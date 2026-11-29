@@ -26,7 +26,7 @@ export default function Header({
   saved: boolean,
   hasUnsavedChanges?: boolean,
   showPulse?: boolean,
-  updateTracker: (k: 'vigor' | 'strain' | 'dp' | 'ap' | 'acc', amount: number) => void,
+  updateTracker: (k: 'vigor' | 'tvg' | 'strain' | 'dp' | 'ap' | 'acc', amount: number) => void,
   readOnly?: boolean,
   onOpenSettings?: () => void,
   onOpenInRules?: (chapterId: string, sectionId: string) => void,

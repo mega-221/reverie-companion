@@ -490,7 +490,7 @@ export default function NpcCreator({ userId }: { userId: string }) {
                 <span className="text-[11px] font-bold uppercase tracking-widest" style={{ color: 'var(--rev-text-muted)' }}>
                   Vitals &amp; Combat Stats
                 </span>
-                <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5">
+                <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-5 gap-2.5">
                   {(
                     [
                       { key: 'vigorMax', label: 'Vigor Max' },
@@ -500,29 +500,40 @@ export default function NpcCreator({ userId }: { userId: string }) {
                       { key: 'eva', label: 'Evasion' },
                       { key: 'acc', label: 'Base ACC' },
                       { key: 'mov', label: 'Movement' },
+                      { key: 'acpMax', label: 'Action Points (ACP)' },
+                      { key: 'reactionMax', label: 'Reactions' },
+                      { key: 'moveActionsMax', label: 'Move Actions' },
                     ] as const
-                  ).map(({ key, label }) => (
-                    <label
-                      key={key}
-                      className="flex flex-col gap-1 text-[10px] font-bold uppercase tracking-wider"
-                      style={{ color: 'var(--rev-text-muted)' }}
-                    >
-                      {label}
-                      <input
-                        type="number"
-                        value={draft.stats[key]}
-                        onChange={(e) => {
-                          const val = Number.parseInt(e.target.value, 10);
-                          updateDraft((p) => ({
-                            ...p,
-                            stats: { ...p.stats, [key]: Number.isFinite(val) ? val : 0 },
-                          }));
-                        }}
-                        onBlur={() => handleSaveDraft()}
-                        className="rev-input px-2 py-1.5 text-sm font-bold text-center tabular-nums"
-                      />
-                    </label>
-                  ))}
+                  ).map(({ key, label }) => {
+                    const isActionResource = key === 'acpMax' || key === 'reactionMax' || key === 'moveActionsMax';
+                    return (
+                      <label
+                        key={key}
+                        className="flex flex-col gap-1 text-[10px] font-bold uppercase tracking-wider"
+                        style={{ color: 'var(--rev-text-muted)' }}
+                      >
+                        {label}
+                        <input
+                          type="number"
+                          min={isActionResource ? 0 : undefined}
+                          max={isActionResource ? 12 : undefined}
+                          value={draft.stats[key]}
+                          onChange={(e) => {
+                            const val = Number.parseInt(e.target.value, 10);
+                            const normalized = Number.isFinite(val)
+                              ? isActionResource ? Math.max(0, Math.min(12, val)) : val
+                              : 0;
+                            updateDraft((p) => ({
+                              ...p,
+                              stats: { ...p.stats, [key]: normalized },
+                            }));
+                          }}
+                          onBlur={() => handleSaveDraft()}
+                          className="rev-input px-2 py-1.5 text-sm font-bold text-center tabular-nums"
+                        />
+                      </label>
+                    );
+                  })}
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                   <label className="flex flex-col gap-1 text-[10px] font-bold uppercase tracking-wider" style={{ color: 'var(--rev-text-muted)' }}>
@@ -1124,7 +1135,7 @@ export default function NpcCreator({ userId }: { userId: string }) {
                             placeholder="Item Name"
                           />
                           <select
-                            value={item.equippedSlot || 'extra'}
+                            value={item.equippedSlot || ''}
                             onChange={(e) => updateDraft((p) => ({
                               ...p,
                               items: p.items.map((x, i) => (i === idx ? { ...x, equippedSlot: e.target.value as any } : x)),
@@ -1134,8 +1145,23 @@ export default function NpcCreator({ userId }: { userId: string }) {
                             <option value="mainHand">Main Hand</option>
                             <option value="offHand">Off Hand</option>
                             <option value="armour">Armour</option>
-                            <option value="extra">Equipped / Carried</option>
+                            <option value="extra">Extra (Equipped)</option>
+                            <option value="">Carried</option>
                           </select>
+                          {item.equippedSlot === 'mainHand' && (
+                            <select
+                              value={item.mainHandMode || '1H'}
+                              onChange={(e) => updateDraft((p) => ({
+                                ...p,
+                                items: p.items.map((x, i) => (i === idx ? { ...x, mainHandMode: e.target.value as '1H' | '2H' } : x)),
+                              }), true)}
+                              className="rev-input px-2 py-1 text-xs font-bold"
+                              aria-label={`${item.name} grip`}
+                            >
+                              <option value="1H">1H</option>
+                              <option value="2H">2H</option>
+                            </select>
+                          )}
                           <input
                             type="text"
                             value={item.dmg || ''}

@@ -558,7 +558,7 @@ export default function DiceRollerModal({
                   <button
                     type="button"
                     onClick={() => launch(buildDeathSaveRollSession())}
-                    className="rev-btn-secondary min-h-[42px] w-full py-2 text-xs font-bold uppercase tracking-wider border-red-800/80 text-red-300 hover:bg-red-950/50"
+                    className="rev-btn-danger min-h-[42px] w-full py-2 text-xs font-bold uppercase tracking-wider"
                   >
                     Roll Death Save (4+)
                   </button>

@@ -112,10 +112,84 @@ export function parseAbilityAcpCost(speed?: string, hasFractured?: boolean): { a
   };
 }
 
-export function getStatusStacks(combatant: Combatant, key: CombatStatusKey): number {
+export function isOffTurnCombatAbility(speed?: string): boolean {
+  const baseSpeed = String(speed || '').split('/')[0].trim();
+  return baseSpeed === '|' || baseSpeed === '<';
+}
+
+export function getStatusStacks(combatant: Pick<Combatant, 'statuses'>, key: CombatStatusKey): number {
   const found = combatant.statuses.find((s) => s.key === key);
   if (!found) return 0;
   return found.stacks ?? 1;
+}
+
+export type CombatAttackModifiers = {
+  baseAcc: number;
+  abilityAccMod: number;
+  flankAcc: number;
+  rangedAcc: number;
+  statusPenalty: number;
+  armourPenalty: number;
+  extraAcc: number;
+  totalAccMod: number;
+  abilityDmgMod: number;
+  extraDmg: number;
+  feeblePenalty: number;
+  totalDmgMod: number;
+};
+
+export function calculateCombatAttackModifiers(params: {
+  attacker: Pick<Combatant, 'acc' | 'armourPenalty' | 'statuses'>;
+  ability: Pick<CombatAbility, 'acc' | 'dmg'> | null;
+  isRanged?: boolean;
+  flankingExtraEnemies?: number;
+  rangedModifier?: number;
+  extraAcc?: number;
+  extraDmg?: number;
+}): CombatAttackModifiers {
+  const {
+    attacker,
+    ability,
+    isRanged = false,
+    flankingExtraEnemies = 0,
+    rangedModifier = 0,
+    extraAcc = 0,
+    extraDmg = 0,
+  } = params;
+
+  const baseAcc = attacker.acc;
+  const abilityAccMod = parseSignedMod(ability?.acc);
+  const flankAcc = Math.max(0, Math.min(4, Math.trunc(flankingExtraEnemies)));
+  const rangedAcc = Math.trunc(rangedModifier);
+  const blindPenalty = isRanged && getStatusStacks(attacker, 'blind') > 0 ? 8 : 0;
+  const statusPenalty = getStatusStacks(attacker, 'stun') + blindPenalty;
+  const armourPenalty = attacker.armourPenalty || 0;
+  const normalizedExtraAcc = Math.trunc(extraAcc);
+  const abilityDmgMod = parseSignedMod(ability?.dmg);
+  const normalizedExtraDmg = Math.trunc(extraDmg);
+  const feeblePenalty = getStatusStacks(attacker, 'feeble');
+
+  return {
+    baseAcc,
+    abilityAccMod,
+    flankAcc,
+    rangedAcc,
+    statusPenalty,
+    armourPenalty,
+    extraAcc: normalizedExtraAcc,
+    totalAccMod:
+      baseAcc +
+      abilityAccMod +
+      flankAcc +
+      rangedAcc +
+      normalizedExtraAcc -
+      statusPenalty -
+      armourPenalty,
+    abilityDmgMod,
+    extraDmg: normalizedExtraDmg,
+    feeblePenalty,
+    totalDmgMod: abilityDmgMod + normalizedExtraDmg - feeblePenalty,
+  };
 }
 
 export function getEffectiveEva(combatant: Combatant): number {
@@ -178,7 +252,7 @@ export function buildCombatantFromCharacter(
   const armourCombatPenalty = getArmourCombatPenalty(data, getEntryByName);
   const rawVigor = data.trackers.vigor ?? vigorMax(data);
   const vMax = vigorMax(data);
-  const overflowTmv = Math.max(0, rawVigor - vMax);
+  const temporaryVigor = Math.max(0, data.trackers.tvg || 0);
 
   const equipmentList = resolvePcEquipment(char, getEntryByName);
   const offhandWeapon = equipmentList.find((e) => e.slot === 'offHand' && e.category?.toLowerCase() === 'weapon');
@@ -256,6 +330,30 @@ export function buildCombatantFromCharacter(
       };
     });
 
+  const equipmentSources = new Set(equipmentList.map((item) => item.name.trim().toLowerCase()));
+  const equipmentAbs: CombatAbility[] = allAbs
+    .filter(
+      (ability) =>
+        ability.data.feature_type === 'active' &&
+        equipmentSources.has(String(ability.data.source || '').trim().toLowerCase())
+    )
+    .map((ability) => ({
+      id: `equipment-${ability.id}`,
+      name: ability.name,
+      sourceKind: 'equipment',
+      type: (ability.data.type as CombatAbility['type']) || 'utility',
+      speed: ability.data.speed || '',
+      upkeep: ability.data.upkeep || '',
+      range: ability.data.range || '',
+      requirement: ability.data.requirement || '',
+      snCost: Number(ability.data.sn_cost ?? 0) || 0,
+      acc: ability.data.acc ? String(ability.data.acc) : '',
+      dmg: ability.data.dmg ? String(ability.data.dmg) : '',
+      eva: ability.data.eva ? String(ability.data.eva) : '',
+      effect: String(ability.data.description || ''),
+      rankReq: Number(ability.data.class_rank ?? 0),
+    }));
+
   return {
     id: `pc-${char.id}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
     side,
@@ -274,20 +372,23 @@ export function buildCombatantFromCharacter(
     dpMax: dpMax(data),
     ap: data.trackers.ap ?? 0,
     apMax: apMax(data, getEntryByName),
-    tmv: overflowTmv,
+    tmv: temporaryVigor,
     eva: evasion(data) + offhandEvaBonus,
     acc: (data.trackers.acc || 0) + accuracyBonus(data),
     mov: movementTiles(data, getEntryByName),
     armourPenalty: burdenPenalty + armourCombatPenalty,
     resists: armourInfo?.resists && armourInfo.resists !== '-' ? armourInfo.resists : undefined,
     hasActed: false,
-    moveUsed: false,
+    moveActionsMax: 1,
+    moveActionsRemaining: 1,
+    acpMax: 3,
     acpRemaining: 3,
-    reactionUsed: false,
+    reactionMax: 1,
+    reactionsRemaining: 1,
     statuses: [],
     mainHandMode: data.equipment.mainHandMode === '2H' ? '2H' : '1H',
     equipmentList,
-    abilities: [...classAbs, ...equippedDiscAbs, ...basicAbs],
+    abilities: [...classAbs, ...equippedDiscAbs, ...equipmentAbs, ...basicAbs],
   };
 }
 
@@ -296,7 +397,8 @@ export function buildCombatantFromNpc(
   side: CombatantSide,
   displayName?: string
 ): Combatant {
-  const equipmentList: CombatEquipmentItem[] = (npc.items || []).map((item) => ({
+  const equippedItems = (npc.items || []).filter((item) => Boolean(item.equippedSlot));
+  const equipmentList: CombatEquipmentItem[] = equippedItems.map((item) => ({
     id: item.id,
     slot: item.equippedSlot || 'extra',
     name: item.customName || item.name,
@@ -307,6 +409,7 @@ export function buildCombatantFromNpc(
     ap: item.ap,
     effect: item.effect || item.description,
   }));
+  const mainHandItem = equippedItems.find((item) => item.equippedSlot === 'mainHand');
 
   const abilities: CombatAbility[] = (npc.abilities || []).map((ab) => ({
     id: ab.id,
@@ -348,11 +451,14 @@ export function buildCombatantFromNpc(
     armourPenalty: 0,
     resists: npc.stats.resists || undefined,
     hasActed: false,
-    moveUsed: false,
-    acpRemaining: 3,
-    reactionUsed: false,
+    moveActionsMax: npc.stats.moveActionsMax,
+    moveActionsRemaining: npc.stats.moveActionsMax,
+    acpMax: npc.stats.acpMax,
+    acpRemaining: npc.stats.acpMax,
+    reactionMax: npc.stats.reactionMax,
+    reactionsRemaining: npc.stats.reactionMax,
     statuses: [],
-    mainHandMode: '1H',
+    mainHandMode: mainHandItem?.mainHandMode === '2H' ? '2H' : '1H',
     equipmentList,
     abilities,
   };
@@ -424,30 +530,18 @@ export function resolveCombatAttack(params: {
   ];
   const diceSum = dice[0] + dice[1] + dice[2];
   const classRank = Math.max(0, attacker.classRank);
-  const baseAcc = attacker.acc;
-  const abilityAccMod = parseSignedMod(ability?.acc);
-  const flankAcc = Math.max(0, Math.min(4, Math.trunc(flankingExtraEnemies)));
-  const rangedAcc = Math.trunc(rangedModifier);
-
-  const stunStacks = getStatusStacks(attacker, 'stun');
-  const blindPenalty = isRanged && getStatusStacks(attacker, 'blind') > 0 ? 8 : 0;
-  const statusPenalty = stunStacks + blindPenalty;
-  const armourPenalty = attacker.armourPenalty || 0;
-
-  const totalRoll =
-    diceSum +
-    classRank +
-    baseAcc +
-    abilityAccMod +
-    flankAcc +
-    rangedAcc +
-    Math.trunc(extraAcc) -
-    statusPenalty -
-    armourPenalty;
+  const modifiers = calculateCombatAttackModifiers({
+    attacker,
+    ability,
+    isRanged,
+    flankingExtraEnemies,
+    rangedModifier,
+    extraAcc,
+    extraDmg,
+  });
+  const totalRoll = diceSum + classRank + modifiers.totalAccMod;
 
   const weaponDmg = parseWeaponDamage(weapon?.dmg, attacker.mainHandMode);
-  const abilityDmgMod = parseSignedMod(ability?.dmg);
-  const feeblePenalty = getStatusStacks(attacker, 'feeble');
 
   const combinedText = `${ability?.effect || ''} ${weapon?.effect || ''}`;
   const totalPierce = extractKeywordTraitValue(combinedText, 'pierce');
@@ -458,11 +552,11 @@ export function resolveCombatAttack(params: {
     const hit = totalRoll >= effectiveEva;
     const overflow = hit ? Math.max(0, Math.floor((totalRoll - effectiveEva) / 2)) : 0;
     const rawDmg = hit
-      ? Math.max(0, weaponDmg + abilityDmgMod + overflow + Math.trunc(extraDmg) - feeblePenalty)
+      ? Math.max(0, weaponDmg + overflow + modifiers.totalDmgMod)
       : 0;
 
     const apBroken = hit ? Math.min(Math.max(0, target.ap), totalBreak) : 0;
-    // TMV absorbs incoming DMG (unaffected by armour) before main health pool + AP
+    // Temporary Vigor absorbs incoming damage before the main health pool and AP.
     const tmvAbsorbed = hit ? Math.min(Math.max(0, target.tmv), rawDmg) : 0;
     const dmgPastTmv = Math.max(0, rawDmg - tmvAbsorbed);
     const effectiveAp = Math.max(0, target.ap - totalPierce);
@@ -475,9 +569,9 @@ export function resolveCombatAttack(params: {
       hit,
       overflow,
       weaponDmg,
-      abilityDmgMod,
-      feeblePenalty,
-      bonusDmg: Math.trunc(extraDmg),
+      abilityDmgMod: modifiers.abilityDmgMod,
+      feeblePenalty: modifiers.feeblePenalty,
+      bonusDmg: modifiers.extraDmg,
       rawDmg,
       totalPierce,
       effectiveAp,
@@ -492,13 +586,13 @@ export function resolveCombatAttack(params: {
     dice,
     diceSum,
     classRank,
-    baseAcc,
-    abilityAccMod,
-    flankAcc,
-    rangedAcc,
-    statusPenalty,
-    armourPenalty,
-    extraAcc: Math.trunc(extraAcc),
+    baseAcc: modifiers.baseAcc,
+    abilityAccMod: modifiers.abilityAccMod,
+    flankAcc: modifiers.flankAcc,
+    rangedAcc: modifiers.rangedAcc,
+    statusPenalty: modifiers.statusPenalty,
+    armourPenalty: modifiers.armourPenalty,
+    extraAcc: modifiers.extraAcc,
     totalRoll,
     outcomes,
   };

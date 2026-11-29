@@ -34,6 +34,9 @@ export const KeywordText: React.FC<KeywordTextProps> = ({
     <>
       {segments.map((seg, idx) => {
         if (seg.keyword && seg.glossary) {
+          const displayText = seg.keyword === 'tmv'
+            ? seg.text.replace(/\bTMV\b/gi, 'TVG')
+            : seg.text;
           return (
             <Tooltip
               key={idx}
@@ -47,7 +50,7 @@ export const KeywordText: React.FC<KeywordTextProps> = ({
                 className="rev-keep-color font-bold"
                 style={{ color: KEYWORD_CSS_VAR[seg.keyword] }}
               >
-                <HighlightedText text={seg.text} query={query} />
+                <HighlightedText text={displayText} query={query} />
               </strong>
             </Tooltip>
           );

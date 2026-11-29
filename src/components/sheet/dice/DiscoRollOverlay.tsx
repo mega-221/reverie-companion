@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { useBodyScrollLock } from '../../../hooks/useBodyScrollLock';
 import { getSeasonHex } from '../../../constants/reverie';
@@ -24,6 +24,8 @@ interface DiscoRollOverlayProps {
   currentDp: number;
   namedConvictions: ConvictionOption[];
   readOnly?: boolean;
+  combatResult?: ReactNode;
+  acceptLabel?: string;
   onExertDie: (dieId: string) => void;
   onSpendDestiny: (conviction: ConvictionOption) => void;
   onAccept: (session: ActiveRollSession, restoreVigor: boolean, restoreStrain: boolean) => void;
@@ -89,7 +91,7 @@ function renderDieFaceContent(
   }
 
   return (
-    <span className={`font-spectral font-bold text-xl sm:text-2xl tabular-nums transition-colors duration-300 ${textToneClass}`}>
+    <span className={`font-sans font-bold text-xl sm:text-2xl tabular-nums transition-colors duration-300 ${textToneClass}`}>
       {value}
     </span>
   );
@@ -104,6 +106,8 @@ export default function DiscoRollOverlay({
   currentDp,
   namedConvictions,
   readOnly = false,
+  combatResult,
+  acceptLabel,
   onExertDie,
   onSpendDestiny,
   onAccept,
@@ -301,7 +305,7 @@ export default function DiscoRollOverlay({
               <span className="text-[10px] uppercase tracking-widest text-neutral-400 font-bold block">
                 {session.targetLabel || 'CL'}
               </span>
-              <span className="text-xl font-bold text-white tabular-nums">
+              <span className="font-sans text-xl font-bold text-white tabular-nums">
                 {session.category === 'death_save' ? `${session.targetValue}+` : session.targetValue}
               </span>
             </div>
@@ -440,7 +444,7 @@ export default function DiscoRollOverlay({
           <div className="overflow-hidden min-h-0">
             <div className="space-y-4 pt-3">
               {!outcome.isPureCoinflip && (
-                <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-lg border border-white/20 bg-black/40 text-sm font-mono">
+                <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-lg border border-white/20 bg-black/40 text-sm font-sans">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="px-2 py-0.5 rounded bg-white/20 font-bold text-white tabular-nums">
                       Dice: {outcome.diceSum}
@@ -465,58 +469,60 @@ export default function DiscoRollOverlay({
                   </div>
                   <div className="flex items-baseline gap-2 ml-auto">
                     <span className="text-xs uppercase tracking-widest text-neutral-400 font-bold">Total</span>
-                    <span className="font-spectral font-bold text-2xl text-white tabular-nums">
+                    <span className="font-sans font-bold text-2xl text-white tabular-nums">
                       {outcome.total}
                     </span>
                   </div>
                 </div>
               )}
 
-              {/* Verdict Box (Yellow on Radiant, Green on Success, Red on Failure) */}
-              <div className={`rounded-xl border p-4 text-center space-y-3 transition-colors duration-300 ${verdictBoxClass}`}>
-                <div
-                  className={`font-spectral font-bold text-xl tracking-wider uppercase ${
-                    outcome.outcomeTone === 'radiant'
-                      ? 'rev-keep-color text-yellow-300 drop-shadow-[0_0_10px_rgba(250,204,21,0.45)]'
-                      : ''
-                  }`}
-                >
-                  {outcome.outcomeLabel}
-                </div>
+              {session.category === 'combat' ? combatResult : (
+                /* Verdict Box (Yellow on Radiant, Green on Success, Red on Failure) */
+                <div className={`rounded-xl border p-4 text-center space-y-3 transition-colors duration-300 ${verdictBoxClass}`}>
+                  <div
+                    className={`font-spectral font-bold text-xl tracking-wider uppercase ${
+                      outcome.outcomeTone === 'radiant'
+                        ? 'rev-keep-color text-yellow-300 drop-shadow-[0_0_10px_rgba(250,204,21,0.45)]'
+                        : ''
+                    }`}
+                  >
+                    {outcome.outcomeLabel}
+                  </div>
 
-                {outcome.outcomeTone === 'radiant' &&
-                  (session.category === 'skill' ||
-                    session.category === 'special_skill' ||
-                    session.category === 'attribute') && (
-                    <div className="space-y-3 pt-2 border-t border-yellow-500/50 text-left">
-                      <p className="rev-keep-color text-xs text-yellow-100/90 leading-relaxed">
-                        Radiant Success (CL +4): Select restoration options below to apply when closing this roll.
-                      </p>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        <label className="rev-keep-color flex items-center gap-2 text-xs font-semibold cursor-pointer p-2 rounded border border-yellow-500/50 bg-yellow-900/35 hover:bg-yellow-900/55 text-yellow-100 transition-colors">
-                          <input
-                            type="checkbox"
-                            checked={radiantVigorSelected}
-                            onChange={(e) => setRadiantVigorSelected(e.target.checked)}
-                            className="w-4 h-4 rounded"
-                            style={{ accentColor: '#facc15' }}
-                          />
-                          <span>Restore 3 Vigor</span>
-                        </label>
-                        <label className="rev-keep-color flex items-center gap-2 text-xs font-semibold cursor-pointer p-2 rounded border border-yellow-500/50 bg-yellow-900/35 hover:bg-yellow-900/55 text-yellow-100 transition-colors">
-                          <input
-                            type="checkbox"
-                            checked={radiantStrainSelected}
-                            onChange={(e) => setRadiantStrainSelected(e.target.checked)}
-                            className="w-4 h-4 rounded"
-                            style={{ accentColor: '#facc15' }}
-                          />
-                          <span>Restore 3 Strain</span>
-                        </label>
+                  {outcome.outcomeTone === 'radiant' &&
+                    (session.category === 'skill' ||
+                      session.category === 'special_skill' ||
+                      session.category === 'attribute') && (
+                      <div className="space-y-3 pt-2 border-t border-yellow-500/50 text-left">
+                        <p className="rev-keep-color text-xs text-yellow-100/90 leading-relaxed">
+                          Radiant Success (CL +4): Select restoration options below to apply when closing this roll.
+                        </p>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <label className="rev-keep-color flex items-center gap-2 text-xs font-semibold cursor-pointer p-2 rounded border border-yellow-500/50 bg-yellow-900/35 hover:bg-yellow-900/55 text-yellow-100 transition-colors">
+                            <input
+                              type="checkbox"
+                              checked={radiantVigorSelected}
+                              onChange={(e) => setRadiantVigorSelected(e.target.checked)}
+                              className="w-4 h-4 rounded"
+                              style={{ accentColor: '#facc15' }}
+                            />
+                            <span>Restore 3 Vigor</span>
+                          </label>
+                          <label className="rev-keep-color flex items-center gap-2 text-xs font-semibold cursor-pointer p-2 rounded border border-yellow-500/50 bg-yellow-900/35 hover:bg-yellow-900/55 text-yellow-100 transition-colors">
+                            <input
+                              type="checkbox"
+                              checked={radiantStrainSelected}
+                              onChange={(e) => setRadiantStrainSelected(e.target.checked)}
+                              className="w-4 h-4 rounded"
+                              style={{ accentColor: '#facc15' }}
+                            />
+                            <span>Restore 3 Strain</span>
+                          </label>
+                        </div>
                       </div>
-                    </div>
-                  )}
-              </div>
+                    )}
+                </div>
+              )}
 
               {/* Destiny Menu — smooth collapsible height */}
               <div
@@ -623,7 +629,7 @@ export default function DiscoRollOverlay({
                 : 'bg-white/20 text-neutral-400 cursor-not-allowed'
             }`}
           >
-            {allSettled ? 'Accept' : 'Rolling...'}
+            {allSettled ? acceptLabel || 'Accept' : 'Rolling...'}
           </button>
         </div>
       </div>

@@ -19,6 +19,7 @@ export type SheetSettingsConfig = {
   char: Character;
   ownerId: string;
   isOwner: boolean;
+  onExport: () => void;
   onSettingsSaved: (result: { editors: AllowedEditor[]; dynamicTheme: boolean }) => void;
 };
 
@@ -56,6 +57,7 @@ export default function SettingsModal({
   const [lookingUp, setLookingUp] = useState(false);
   const [savingSheet, setSavingSheet] = useState(false);
   const [sheetError, setSheetError] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
   const [partySuggestions, setPartySuggestions] = useState<ProfileSuggestion[]>([]);
 
   const isBusy = savingProfile || savingSheet || lookingUp;
@@ -68,6 +70,7 @@ export default function SettingsModal({
     setUsername(currentUsername);
     setProfileSuccess(null);
     setProfileError(null);
+    setExportError(null);
   }, [currentUsername, isOpen]);
 
   useEffect(() => {
@@ -260,6 +263,16 @@ export default function SettingsModal({
     setSavingSheet(false);
     sheetConfig.onSettingsSaved({ editors, dynamicTheme });
     onClose();
+  }
+
+  function handleSheetExport() {
+    if (!sheetConfig) return;
+    setExportError(null);
+    try {
+      sheetConfig.onExport();
+    } catch (exportFailure) {
+      setExportError(exportFailure instanceof Error ? exportFailure.message : 'Character export failed.');
+    }
   }
 
   if (!isOpen) return null;
@@ -567,6 +580,29 @@ export default function SettingsModal({
                 Only the character owner can modify sheet-specific theme overrides or external editor permissions.
               </div>
             )}
+
+            <div className="rev-inset p-3.5 flex flex-col gap-3">
+              <div className="flex flex-col gap-1">
+                <span className="text-xs font-bold uppercase tracking-wider" style={{ color: 'var(--rev-text-bright)' }}>
+                  Export
+                </span>
+                <p className="text-[11px] leading-snug" style={{ color: 'var(--rev-text-muted)' }}>
+                  Downloads this sheet's character data as JSON for importing as a new character in Reverie Companion.
+                </p>
+              </div>
+              {exportError && (
+                <div className="sheet-panel-red text-sm p-3" role="alert" style={{ color: 'var(--rev-accent-text)' }}>
+                  Export failed: {exportError}
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={handleSheetExport}
+                className="w-full py-2.5 font-bold text-sm rev-btn-secondary"
+              >
+                Export
+              </button>
+            </div>
 
             {/* Dynamic Seasonal Theme */}
             <div className="rev-inset p-3.5 flex flex-col gap-2">

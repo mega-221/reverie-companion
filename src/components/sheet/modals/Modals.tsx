@@ -169,7 +169,7 @@ export function LevelUpModal({ char, levelUpTarget, setLevelUpTarget, handleAdva
           </div>
 
           <div className="flex gap-2 w-full mt-2">
-            <button onClick={handleRegress} disabled={isMinned} className={`flex-1 py-3 rounded-lg font-bold text-sm border shadow-sm transition-colors flex items-center justify-center gap-2 ${isMinned ? 'bg-gray-800 text-gray-600 border-gray-700 cursor-not-allowed' : 'bg-red-950/40 text-red-300 border-red-900 hover:bg-red-900/60'}`}><span>←</span> Regress</button>
+            <button onClick={handleRegress} disabled={isMinned} className={`flex-1 py-3 rounded-lg font-bold text-sm shadow-sm transition-colors flex items-center justify-center gap-2 ${isMinned ? 'bg-gray-800 text-gray-600 border border-gray-700 cursor-not-allowed' : 'rev-btn-danger'}`}><span>←</span> Regress</button>
             <button onClick={handleAdvance} disabled={isAdvanceDisabled} className={`flex-1 py-3 rounded-lg font-bold text-sm border shadow-sm transition-colors flex items-center justify-center gap-2 ${isAdvanceDisabled ? 'bg-gray-800 text-gray-600 border-gray-700 cursor-not-allowed' : 'bg-green-950/40 text-green-300 border-green-900 hover:bg-green-900/60'}`}>Advance <span>→</span></button>
           </div>
           

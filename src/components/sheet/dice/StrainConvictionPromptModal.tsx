@@ -84,7 +84,7 @@ export default function StrainConvictionPromptModal({
             <button
               type="button"
               onClick={() => onSelectConviction({ name: 'Unconvicted', season: '', rank: 0 })}
-              className="w-full min-h-[48px] px-4 py-2.5 rounded-lg border border-red-800/70 bg-red-950/40 hover:bg-red-900/50 text-sm font-bold text-red-100 transition-colors"
+              className="rev-btn-danger w-full min-h-[48px] px-4 py-2.5 text-sm font-bold"
             >
               Roll Without Conviction (+0 vs CL 18) →
             </button>

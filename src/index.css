@@ -157,6 +157,21 @@ html {
   .rev-btn-primary:hover:not(:disabled) {
     background-color: var(--rev-accent-hover);
   }
+  .rev-btn-danger {
+    background-color: #7f1d1d;
+    border: 1px solid #b91c1c;
+    color: #fee2e2;
+    border-radius: var(--rev-radius-control);
+    transition: background-color 150ms ease, border-color 150ms ease, opacity 150ms ease;
+  }
+  .rev-btn-danger:hover:not(:disabled) {
+    background-color: #991b1b;
+    border-color: #dc2626;
+  }
+  .rev-btn-danger:focus-visible {
+    outline: 2px solid #f87171;
+    outline-offset: 2px;
+  }
   .rev-btn-secondary {
     background-color: var(--rev-surface);
     border: 1px solid var(--rev-border-strong);

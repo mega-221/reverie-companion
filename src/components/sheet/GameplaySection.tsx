@@ -28,7 +28,7 @@ export default function GameplaySection({
 }: {
   char: Character;
   patch: (p: Partial<CharacterData>) => void;
-  updateTracker: (key: 'vigor' | 'strain' | 'dp' | 'ap' | 'acc', amount: number) => void;
+  updateTracker: (key: 'vigor' | 'tvg' | 'strain' | 'dp' | 'ap' | 'acc', amount: number) => void;
   setLevelUpTarget: (target: LevelUpTarget) => void;
   setIsClassModalOpen: (open: boolean) => void;
   setIsPathModalOpen: (open: boolean) => void;

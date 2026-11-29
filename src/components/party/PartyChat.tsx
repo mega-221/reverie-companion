@@ -69,6 +69,10 @@ export default function PartyChat({
   userId,
   username,
   isLeader = false,
+  embedded = false,
+  activeTab: controlledActiveTab,
+  onActiveTabChange,
+  hideTabSwitcher = false,
   incomingMessages,
   onConsumeIncomingMessages,
   deletedMessageIds = [],
@@ -82,6 +86,10 @@ export default function PartyChat({
   userId: string;
   username: string;
   isLeader?: boolean;
+  embedded?: boolean;
+  activeTab?: 'chat' | 'log';
+  onActiveTabChange?: (tab: 'chat' | 'log') => void;
+  hideTabSwitcher?: boolean;
   incomingMessages: PartyMessage[];
   onConsumeIncomingMessages: () => void;
   deletedMessageIds?: string[];
@@ -102,9 +110,16 @@ export default function PartyChat({
   const [draft, setDraft] = useState('');
   const [deletingIds, setDeletingIds] = useState<Set<string>>(new Set());
   const [processingOfferIds, setProcessingOfferIds] = useState<Set<string>>(new Set());
-  const [activeTab, setActiveTab] = useState<'chat' | 'log'>('chat');
+  const [localActiveTab, setLocalActiveTab] = useState<'chat' | 'log'>('chat');
+  const activeTab = controlledActiveTab ?? localActiveTab;
   const [unreadLogs, setUnreadLogs] = useState(0);
   const listEndRef = useRef<HTMLDivElement>(null);
+
+  const setActiveTab = (tab: 'chat' | 'log') => {
+    setLocalActiveTab(tab);
+    onActiveTabChange?.(tab);
+    if (tab === 'log') setUnreadLogs(0);
+  };
 
   const loadMessages = useCallback(async () => {
     setError(null);
@@ -134,6 +149,10 @@ export default function PartyChat({
       loadMessages();
     }
   }, [refreshSignal, loadMessages]);
+
+  useEffect(() => {
+    if (activeTab === 'log') setUnreadLogs(0);
+  }, [activeTab]);
 
   useEffect(() => {
     if (incomingMessages.length === 0) return;
@@ -192,7 +211,7 @@ export default function PartyChat({
 
   useEffect(() => {
     listEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-  }, [chatMessages.length, logItems.length, activeTab]);
+  }, [chatMessages.length, logItems.length]);
 
   async function handleSend(e?: React.FormEvent) {
     if (e) e.preventDefault();
@@ -320,45 +339,46 @@ export default function PartyChat({
   };
 
   return (
-    <div className="sheet-panel p-4 sm:p-5 flex flex-col gap-3">
+    <div className={embedded ? 'flex flex-col gap-3 min-w-0' : 'sheet-panel p-4 sm:p-5 flex flex-col gap-3'}>
       <div className="flex flex-wrap items-center justify-between gap-2 border-b rev-divider pb-2.5">
         <div className="flex items-center gap-2">
-          <h3 className="font-spectral font-bold text-lg" style={{ color: 'var(--rev-text)' }}>
-            Party
-          </h3>
-          <div className="rev-segmented flex p-0.5 text-xs font-bold">
-            <button
-              type="button"
-              onClick={() => setActiveTab('chat')}
-              className={`px-2.5 py-1 rounded transition-colors ${
-                activeTab === 'chat' ? 'rev-segmented-active' : 'hover:opacity-80'
-              }`}
-              style={activeTab !== 'chat' ? { color: 'var(--rev-text-muted)' } : undefined}
-            >
-              Chat
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setActiveTab('log');
-                setUnreadLogs(0);
-              }}
-              className={`px-2.5 py-1 rounded transition-colors flex items-center gap-1.5 ${
-                activeTab === 'log' ? 'rev-segmented-active' : 'hover:opacity-80'
-              }`}
-              style={activeTab !== 'log' ? { color: 'var(--rev-text-muted)' } : undefined}
-            >
-              <span>Log</span>
-              {unreadLogs > 0 && (
-                <span className="px-1.5 py-0.2 rounded-full bg-amber-500 text-black text-[10px] font-extrabold leading-tight">
-                  {unreadLogs}
-                </span>
-              )}
-              {unreadLogs === 0 && logItems.length > 0 && (
-                <span className="text-[10px] opacity-65 tabular-nums">({logItems.length})</span>
-              )}
-            </button>
-          </div>
+          {!hideTabSwitcher && (
+            <h3 className="font-spectral font-bold text-lg" style={{ color: 'var(--rev-text)' }}>
+              Party
+            </h3>
+          )}
+          {!hideTabSwitcher && (
+            <div className="rev-segmented flex p-0.5 text-xs font-bold">
+              <button
+                type="button"
+                onClick={() => setActiveTab('chat')}
+                className={`px-2.5 py-1 rounded transition-colors ${
+                  activeTab === 'chat' ? 'rev-segmented-active' : 'hover:opacity-80'
+                }`}
+                style={activeTab !== 'chat' ? { color: 'var(--rev-text-muted)' } : undefined}
+              >
+                Chat
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('log')}
+                className={`px-2.5 py-1 rounded transition-colors flex items-center gap-1.5 ${
+                  activeTab === 'log' ? 'rev-segmented-active' : 'hover:opacity-80'
+                }`}
+                style={activeTab !== 'log' ? { color: 'var(--rev-text-muted)' } : undefined}
+              >
+                <span>Log</span>
+                {unreadLogs > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full bg-amber-500 text-black text-[10px] font-extrabold leading-tight">
+                    {unreadLogs}
+                  </span>
+                )}
+                {unreadLogs === 0 && logItems.length > 0 && (
+                  <span className="text-[10px] opacity-65 tabular-nums">({logItems.length})</span>
+                )}
+              </button>
+            </div>
+          )}
         </div>
         <button
           type="button"
@@ -395,7 +415,9 @@ export default function PartyChat({
         </div>
       )}
 
-      <div className="rev-inset p-3 h-64 sm:h-72 xl:h-[26rem] overflow-y-auto no-scrollbar flex flex-col gap-2.5">
+      <div className={`rev-inset p-3 overflow-y-auto no-scrollbar flex flex-col gap-2.5 ${
+        embedded ? 'h-64 sm:h-72 xl:h-[calc(100vh-22rem)] xl:min-h-[24rem] max-h-[50rem]' : 'h-64 sm:h-72 xl:h-[26rem]'
+      }`}>
         {loading ? (
           <p className="text-xs animate-pulse my-auto text-center" style={{ color: 'var(--rev-text-faint)' }}>
             {activeTab === 'log' ? 'Loading roll log...' : 'Loading messages...'}

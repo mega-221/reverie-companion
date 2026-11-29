@@ -3,18 +3,22 @@ export default function CompactVitalMeter({
   label,
   current,
   max,
+  temporaryVigor = 0,
 }: {
   kind: 'vigor' | 'strain' | 'dp' | 'ap';
   label: string;
   current: number;
   max: number;
+  temporaryVigor?: number;
 }) {
   const safeMax = Math.max(1, max);
   const isVigor = kind === 'vigor';
   const isStrain = kind === 'strain';
   const isDestiny = kind === 'dp';
 
-  const hasTemporaryVigor = isVigor && current > safeMax;
+  const overflowVigor = isVigor ? Math.max(0, current - safeMax) : 0;
+  const effectiveTemporaryVigor = Math.max(temporaryVigor, overflowVigor);
+  const hasTemporaryVigor = isVigor && effectiveTemporaryVigor > 0;
   let titleColor = 'text-gray-300';
   let segmentColor = 'bg-red-500';
 
@@ -55,7 +59,9 @@ export default function CompactVitalMeter({
     }
   }
 
-  const totalBars = hasTemporaryVigor ? current : safeMax;
+  const totalBars = isVigor
+    ? safeMax + effectiveTemporaryVigor
+    : current > safeMax ? current : safeMax;
   const pct = Math.max(0, Math.min(100, (current / safeMax) * 100));
 
   return (
@@ -75,11 +81,15 @@ export default function CompactVitalMeter({
             let isTemporary = false;
             let isOverflowing = false;
 
-            if (isVigor && current < 0) isFilled = index >= safeMax + current;
-            else {
+            if (isVigor && index >= safeMax) {
+              isTemporary = true;
+              isFilled = index < safeMax + effectiveTemporaryVigor;
+            } else if (isVigor && current < 0) isFilled = index >= safeMax + current;
+            else if (isVigor && index < safeMax) {
+              isFilled = index < current;
+            } else {
               isFilled = index < current;
               if (isStrain && index < current - safeMax) isOverflowing = true;
-              if (isVigor && index >= safeMax) isTemporary = true;
             }
 
             let segmentClass = 'vital-static flex-1 h-full rounded-[1px] transition-colors duration-200 ';
@@ -92,12 +102,23 @@ export default function CompactVitalMeter({
           })}
         </div>
       ) : (
-        <div className="vital-static h-1.5 w-full rounded-full bg-gray-700/50 overflow-hidden">
-          <div
-            className={`vital-static h-full rounded-full transition-all duration-300 ${hasTemporaryVigor ? 'bg-[#76a5af]' : segmentColor}`}
-            style={{ width: `${pct}%` }}
-          />
-        </div>
+        isVigor && effectiveTemporaryVigor > 0 ? (
+          <div className="vital-static h-1.5 w-full rounded-full overflow-hidden flex gap-px">
+            <div className="h-full bg-gray-700/50" style={{ width: `${(safeMax / totalBars) * 100}%` }}>
+              <div className={`vital-static h-full transition-all duration-300 ${segmentColor}`} style={{ width: `${pct}%` }} />
+            </div>
+            <div className="h-full bg-gray-700/50" style={{ width: `${(effectiveTemporaryVigor / totalBars) * 100}%` }}>
+              <div className="vital-static h-full w-full bg-[#76a5af]" />
+            </div>
+          </div>
+        ) : (
+          <div className="vital-static h-1.5 w-full rounded-full bg-gray-700/50 overflow-hidden">
+            <div
+              className={`vital-static h-full rounded-full transition-all duration-300 ${hasTemporaryVigor ? 'bg-[#76a5af]' : segmentColor}`}
+              style={{ width: `${pct}%` }}
+            />
+          </div>
+        )
       )}
     </div>
   );

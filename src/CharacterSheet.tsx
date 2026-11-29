@@ -22,6 +22,7 @@ import {
   normalizeCharacter,
   saveAndMirrorCharacter,
 } from './utils/characterSync';
+import { createCharacterSheetExport } from './utils/characterSheetTransfer';
 import { executePartyTransferAction } from './utils/itemTransfer';
 import { vigorMax, strainMax, dpMax, apMax } from './calc';
 import {
@@ -203,7 +204,7 @@ export default function CharacterSheet({
             deltaVigorMax !== 0
               ? Math.max(
                   -nextVigorMax,
-                  Math.min(nextVigorMax * 2, merged.trackers.vigor + deltaVigorMax)
+                  Math.min(nextVigorMax, merged.trackers.vigor + deltaVigorMax)
                 )
               : merged.trackers.vigor;
 
@@ -519,6 +520,7 @@ export default function CharacterSheet({
       const nextAMax = apMax(nextChar.data, getEntryByName);
 
       const nextV = nextChar.data.trackers.vigor;
+      const nextTvg = nextChar.data.trackers.tvg;
       const nextS = nextChar.data.trackers.strain;
       const nextD = nextChar.data.trackers.dp;
       const nextA = nextChar.data.trackers.ap ?? 0;
@@ -532,6 +534,7 @@ export default function CharacterSheet({
         const unchanged =
           prevChar.name === nextChar.name &&
           prevChar.data.trackers.vigor === nextV &&
+          prevChar.data.trackers.tvg === nextTvg &&
           prevVMax === nextVMax &&
           prevChar.data.trackers.strain === nextS &&
           prevSMax === nextSMax &&
@@ -547,6 +550,7 @@ export default function CharacterSheet({
         character_id: nextChar.id,
         name: nextChar.name,
         vigor: nextV,
+        tvg: nextTvg,
         vigorMax: nextVMax,
         strain: nextS,
         strainMax: nextSMax,
@@ -740,22 +744,28 @@ export default function CharacterSheet({
     scheduleDebouncedSave(nextChar);
   }
 
-  function updateTracker(key: 'vigor' | 'strain' | 'dp' | 'ap' | 'acc', amount: number) {
+  function updateTracker(key: 'vigor' | 'tvg' | 'strain' | 'dp' | 'ap' | 'acc', amount: number) {
     if (effectiveReadOnly || !charRef.current) return;
     const currentChar = charRef.current;
     const current = currentChar.data.trackers[key];
     let max = Infinity;
     let min = 0;
+    const tvg = Math.max(0, currentChar.data.trackers.tvg || 0);
+    const tvgAbsorbed = key === 'vigor' && amount < 0
+      ? Math.min(tvg, -amount)
+      : 0;
+    const adjustedAmount = key === 'vigor' ? amount + tvgAbsorbed : amount;
 
     if (key === 'vigor') {
       const baseMax = vigorMax(currentChar.data);
-      max = baseMax * 2;
+      max = baseMax;
       min = -baseMax;
     }
+    if (key === 'tvg') min = 0;
     if (key === 'strain') max = strainMax(currentChar.data) * 2;
     if (key === 'dp') max = dpMax(currentChar.data);
 
-    const nextVal = Math.max(min, Math.min(max, current + amount));
+    const nextVal = Math.max(min, Math.min(max, current + adjustedAmount));
     const sLimit = key === 'strain' ? strainMax(currentChar.data) : 0;
     const crossedStrainLimit = key === 'strain' && current < sLimit && nextVal >= sLimit;
 
@@ -763,14 +773,17 @@ export default function CharacterSheet({
       setPulseState('active');
       const endurance = currentChar.data.skills.Endurance || 0;
       const targetVigor = 1 + endurance;
-
-      const newVigor = currentChar.data.trackers.vigor < targetVigor ? currentChar.data.trackers.vigor : targetVigor;
+      const currentVigor = currentChar.data.trackers.vigor;
+      const vigorLoss = Math.max(0, currentVigor - targetVigor);
+      const tvgLoss = Math.min(tvg, vigorLoss);
+      const newVigor = currentVigor - (vigorLoss - tvgLoss);
       const halfMax = max / 2;
 
       patch({
         trackers: {
           ...currentChar.data.trackers,
           vigor: newVigor,
+          tvg: tvg - tvgLoss,
           strain: halfMax,
         },
       });
@@ -794,6 +807,7 @@ export default function CharacterSheet({
       trackers: {
         ...currentChar.data.trackers,
         [key]: nextVal,
+        ...(tvgAbsorbed > 0 ? { tvg: tvg - tvgAbsorbed } : {}),
         ...(key === 'ap' ? { apInitialized: true } : {}),
       },
     });
@@ -1340,6 +1354,26 @@ export default function CharacterSheet({
             char,
             ownerId: char.user_id,
             isOwner,
+            onExport: () => {
+              const currentCharacter = charRef.current;
+              if (!currentCharacter) throw new Error('Character data is not loaded.');
+
+              const payload = createCharacterSheetExport(currentCharacter);
+              const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+              const objectUrl = URL.createObjectURL(blob);
+              try {
+                const link = document.createElement('a');
+                const safeName = payload.character.name
+                  .trim()
+                  .replace(/[<>:"/\\|?*\u0000-\u001F]/g, '-')
+                  .replace(/\s+/g, '-');
+                link.href = objectUrl;
+                link.download = `${safeName || 'character'}.json`;
+                link.click();
+              } finally {
+                window.setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
+              }
+            },
             onSettingsSaved: ({ editors, dynamicTheme }) => {
               if (!charRef.current) return;
               const updated: Character = {
@@ -1475,7 +1509,7 @@ export default function CharacterSheet({
                           completePendingNavigation();
                         }
                       }}
-                      className="w-full py-2.5 px-4 rounded-lg font-bold text-sm border bg-red-900 hover:bg-red-800 border-red-700 text-white shadow-sm transition-colors disabled:opacity-50"
+                      className="rev-btn-primary w-full py-2.5 px-4 rounded-lg font-bold text-sm shadow-sm disabled:opacity-50"
                     >
                       {saving ? 'Saving...' : isRulesNav ? 'Save & Open Rules' : 'Save & Exit'}
                     </button>
@@ -1494,7 +1528,7 @@ export default function CharacterSheet({
                           setHasUnsavedChanges(false);
                           completePendingNavigation();
                         }}
-                        className="flex-1 py-2 px-3 rounded-lg font-bold text-sm border border-red-900/80 text-red-300 bg-red-950/40 hover:bg-red-900/50 transition-colors"
+                        className="rev-btn-danger flex-1 py-2 px-3 rounded-lg font-bold text-sm"
                       >
                         {isRulesNav ? 'Discard & Open Rules' : 'Discard & Exit'}
                       </button>

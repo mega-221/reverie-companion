@@ -81,6 +81,7 @@ export default function PartyDetail({
   const [dateTransition, setDateTransition] = useState<PartyDateTransition | null>(null);
   const [crisisChar, setCrisisChar] = useState<Character | null>(null);
   const [partyView, setPartyView] = useState<'overview' | 'combat'>('overview');
+  const [partyChatTab, setPartyChatTab] = useState<'chat' | 'log'>('chat');
   const [incomingCombatSync, setIncomingCombatSync] = useState<CombatEncounterState | null>(null);
 
   useBodyScrollLock(isEditPartyOpen || isInviteOpen || isShareOpen);
@@ -655,6 +656,7 @@ export default function PartyDetail({
         character_id: targetCharacterId,
         name: liveChar.name,
         vigor: nextData.trackers.vigor,
+        tvg: nextData.trackers.tvg,
         vigorMax: vigorMax(nextData),
         strain: nextData.trackers.strain,
         strainMax: strainMax(nextData),
@@ -741,6 +743,7 @@ export default function PartyDetail({
         character_id: crisisChar.id,
         name: crisisChar.name,
         vigor: nextData.trackers.vigor,
+        tvg: nextData.trackers.tvg,
         vigorMax: vigorMax(nextData),
         strain: nextData.trackers.strain,
         strainMax: strainMax(nextData),
@@ -797,6 +800,29 @@ export default function PartyDetail({
     }
     handleApplyTransferCharUpdate(res.updatedChar);
   };
+
+  const partyChatPanel = (
+    <Suspense fallback={<div className="sheet-panel p-8 text-sm text-center" style={{ color: 'var(--rev-text-muted)' }}>Loading party chat...</div>}>
+      <PartyChat
+        partyId={partyId}
+        userId={userId}
+        username={userUsername}
+        isLeader={isLeader}
+        embedded={partyView === 'combat'}
+        activeTab={partyChatTab}
+        onActiveTabChange={setPartyChatTab}
+        hideTabSwitcher={partyView === 'combat'}
+        incomingMessages={incomingChatMessages}
+        onConsumeIncomingMessages={consumeIncomingMessages}
+        deletedMessageIds={deletedChatIds}
+        onConsumeDeletedMessages={consumeDeletedMessages}
+        refreshSignal={chatRefreshSignal}
+        onBroadcastMessage={(msg) => broadcast('party:chat', msg)}
+        onBroadcastDeleteMessage={(messageId) => broadcast('party:chat:delete', { id: messageId })}
+        onRespondTransferOffer={handleTransferOfferAction}
+      />
+    </Suspense>
+  );
 
   return (
     <div className="w-full">
@@ -898,7 +924,10 @@ export default function PartyDetail({
             </button>
             <button
               type="button"
-              onClick={() => setPartyView('combat')}
+              onClick={() => {
+                setPartyChatTab('chat');
+                setPartyView('combat');
+              }}
               className={`flex-1 sm:flex-none px-3 py-1.5 text-xs font-bold uppercase tracking-wider transition-colors ${
                 partyView === 'combat' ? 'rev-btn-primary shadow-sm' : 'opacity-75 hover:opacity-100'
               }`}
@@ -1013,9 +1042,12 @@ export default function PartyDetail({
         <Suspense fallback={<div className="sheet-panel p-8 text-sm text-center" style={{ color: 'var(--rev-text-muted)' }}>Loading combat tracker...</div>}>
         <CombatTracker
           partyId={partyId}
+          partyName={party.name}
           userId={userId}
           sharedChars={sharedChars}
           isLeader={isLeader}
+          partyChat={partyChatPanel}
+          onPartyChatTabChange={setPartyChatTab}
           incomingCombatSync={incomingCombatSync}
           onBroadcastCombat={(state) => broadcast('party:combat', state)}
           onSyncCharacterUpdate={(updatedChar) => {
@@ -1107,6 +1139,7 @@ export default function PartyDetail({
                 const liveVitals = liveVitalsMap.get(c.id);
                 const vMax = liveVitals ? liveVitals.vigorMax : vigorMax(safeData);
                 const vCur = liveVitals ? liveVitals.vigor : (safeData.trackers.vigor ?? 0);
+                const tvg = liveVitals?.tvg ?? safeData.trackers.tvg ?? 0;
                 const sMax = liveVitals ? liveVitals.strainMax : strainMax(safeData);
                 const sCur = liveVitals ? liveVitals.strain : (safeData.trackers.strain ?? 0);
                 const dMax = liveVitals ? liveVitals.dpMax : dpMax(safeData);
@@ -1165,7 +1198,9 @@ export default function PartyDetail({
                         showAp ? 'grid-cols-2 sm:grid-cols-4' : 'grid-cols-3'
                       }`}
                     >
-                      <CompactVitalMeter kind="vigor" label="VG" current={vCur} max={vMax} />
+                      <div className="flex flex-col gap-1">
+                        <CompactVitalMeter kind="vigor" label="VG" current={vCur} max={vMax} temporaryVigor={tvg} />
+                      </div>
                       <CompactVitalMeter kind="strain" label="SN" current={sCur} max={sMax} />
                       <CompactVitalMeter kind="dp" label="DP" current={dCur} max={dMax} />
                       {showAp && (
@@ -1198,22 +1233,7 @@ export default function PartyDetail({
 
         {/* Party Chat Column */}
         <div className="lg:col-span-12 xl:col-span-4">
-          <Suspense fallback={<div className="sheet-panel p-8 text-sm text-center" style={{ color: 'var(--rev-text-muted)' }}>Loading party chat...</div>}>
-          <PartyChat
-            partyId={partyId}
-            userId={userId}
-            username={userUsername}
-            isLeader={isLeader}
-            incomingMessages={incomingChatMessages}
-            onConsumeIncomingMessages={consumeIncomingMessages}
-            deletedMessageIds={deletedChatIds}
-            onConsumeDeletedMessages={consumeDeletedMessages}
-            refreshSignal={chatRefreshSignal}
-            onBroadcastMessage={(msg) => broadcast('party:chat', msg)}
-            onBroadcastDeleteMessage={(messageId) => broadcast('party:chat:delete', { id: messageId })}
-            onRespondTransferOffer={handleTransferOfferAction}
-          />
-          </Suspense>
+          {partyChatPanel}
         </div>
       </div>
       )}

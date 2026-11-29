@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { supabase } from './supabase';
 import { defaultCharacterData } from './defaults';
@@ -7,7 +7,11 @@ import { useConfirm } from './components/sheet/ConfirmDialog';
 import { calculateTierFromLevel, getSpendableXp } from './components/sheet/progression/progressionData';
 import { useBodyScrollLock } from './hooks/useBodyScrollLock';
 import { useEscapeKey } from './hooks/useEscapeKey';
-import { saveAndMirrorCharacter, safeCharacterData } from './utils/characterSync';
+import { normalizeCharacter, saveAndMirrorCharacter, safeCharacterData } from './utils/characterSync';
+import {
+  findMissingCompendiumReferences,
+  parseCharacterSheetExport,
+} from './utils/characterSheetTransfer';
 import { useCompendium } from './CompendiumContext';
 import { Tooltip } from './components/sheet/utils';
 import {
@@ -357,6 +361,11 @@ export default function CharacterList({
   const [mobileShowcaseOpen, setMobileShowcaseOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [importing, setImporting] = useState(false);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [importNotice, setImportNotice] = useState<string | null>(null);
+  const importInputRef = useRef<HTMLInputElement>(null);
+  const { getEntryByName, loading: compendiumLoading } = useCompendium();
   const { askConfirm, confirmDialog } = useConfirm();
 
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
@@ -396,6 +405,62 @@ export default function CharacterList({
   }
 
   useEffect(() => { load(); }, []);
+
+  async function handleImportFile(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = '';
+    if (!file) return;
+
+    setImporting(true);
+    setImportError(null);
+    setImportNotice(null);
+    try {
+      if (compendiumLoading) {
+        throw new Error('Wait for the database compendium to finish loading before importing.');
+      }
+
+      const imported = parseCharacterSheetExport(await file.text());
+      const importedData = safeCharacterData(imported.data);
+      delete importedData.allowedEditors;
+      const now = new Date().toISOString();
+      const normalized = normalizeCharacter({
+        id: crypto.randomUUID(),
+        user_id: userId,
+        name: imported.name,
+        data: importedData,
+        created_at: now,
+        updated_at: now,
+      }, getEntryByName);
+      delete normalized.data.allowedEditors;
+
+      const missingReferences = findMissingCompendiumReferences(normalized.data, getEntryByName);
+      const { data, error: insertError } = await supabase
+        .from('characters')
+        .insert({
+          name: normalized.name,
+          user_id: userId,
+          data: normalized.data,
+        })
+        .select('*')
+        .single();
+
+      if (insertError) throw new Error(insertError.message);
+      if (!data) throw new Error('The database did not return the imported character.');
+
+      const importedCharacter = data as Character;
+      setChars((current) => [importedCharacter, ...current]);
+      setSelectedCharId(importedCharacter.id);
+      setImportNotice(
+        missingReferences.length
+          ? `Imported "${importedCharacter.name}". These selections could not be resolved from the current database compendium: ${missingReferences.join(', ')}.`
+          : `Imported "${importedCharacter.name}" as a new character.`
+      );
+    } catch (importFailure) {
+      setImportError(importFailure instanceof Error ? importFailure.message : 'Character import failed.');
+    } finally {
+      setImporting(false);
+    }
+  }
 
   useEscapeKey(isCreateModalOpen && !creating, () => setIsCreateModalOpen(false));
   useEscapeKey(Boolean(renamingChar) && !renaming, () => setRenamingChar(null));
@@ -526,6 +591,22 @@ export default function CharacterList({
           </p>
         </div>
         <button
+          type="button"
+          disabled={loading || Boolean(error) || importing || creating || compendiumLoading}
+          title={compendiumLoading ? 'Wait for the database compendium to load' : 'Import a character JSON file'}
+          onClick={() => importInputRef.current?.click()}
+          className="rev-btn-secondary px-4 py-2.5 font-bold shadow-sm flex items-center gap-2 shrink-0 text-sm disabled:opacity-50"
+        >
+          {importing ? 'Importing...' : 'Import JSON'}
+        </button>
+        <input
+          ref={importInputRef}
+          type="file"
+          accept=".json,application/json"
+          className="hidden"
+          onChange={handleImportFile}
+        />
+        <button
           onClick={() => {
             setNewCharName('');
             setNewCharLevel(0);
@@ -537,6 +618,17 @@ export default function CharacterList({
           <span>+ New Character</span>
         </button>
       </div>
+
+      {importError && (
+        <div className="sheet-panel-red text-sm p-3 mb-4" role="alert" style={{ color: 'var(--rev-accent-text)' }}>
+          Import failed: {importError}
+        </div>
+      )}
+      {importNotice && (
+        <div className="sheet-panel p-3 mb-4 text-sm" role="status" style={{ color: 'var(--rev-text-secondary)' }}>
+          {importNotice}
+        </div>
+      )}
 
       {error && (
         <div className="sheet-panel-red text-sm p-4 mb-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3" style={{ color: 'var(--rev-accent-text)' }}>

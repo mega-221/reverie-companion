@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type {
   Character,
@@ -18,6 +18,7 @@ import { KeywordText } from '../common/KeywordText';
 import { SpeedTagPills } from '../common/SpeedTagPills';
 import { Tooltip } from '../sheet/utils';
 import { getSpeedData, getTypeStyle } from '../sheet/utils';
+import CompactVitalMeter from './CompactVitalMeter';
 import { loadNpcs } from '../../utils/npcStorage';
 import { safeCharacterData, saveAndMirrorCharacter } from '../../utils/characterSync';
 import { apMax, dpMax, strainMax, vigorMax } from '../../calc';
@@ -35,15 +36,17 @@ import {
   COMBAT_STATUS_CATALOG,
   buildCombatantFromCharacter,
   buildCombatantFromNpc,
+  calculateCombatAttackModifiers,
   getEffectiveEva,
+  isOffTurnCombatAbility,
   parseAbilityAcpCost,
-  parseSignedMod,
   parseWeaponDamage,
   resolveCombatAttack,
 } from '../../utils/combatMath';
 import {
   createInitialCombatEncounter,
   getCombatStorageKey,
+  normalizeCombatEncounter,
 } from '../../utils/combatTrackerState';
 
 function getStatusBadgeStyle(key: CombatStatusKey): string {
@@ -79,20 +82,74 @@ function getStatusBadgeStyle(key: CombatStatusKey): string {
   }
 }
 
+function formatSignedModifier(value: number): string {
+  return `${value >= 0 ? '+' : ''}${value}`;
+}
+
+type AttackModalState = {
+  attackerId: string;
+  ability: CombatAbility | null;
+  weaponId: string;
+  targetIds: string[];
+  flanking: number;
+  isRanged: boolean;
+  distanceMod: number;
+  coverMod: number;
+  speedMod: number;
+  extraAcc: number;
+  extraDmg: number;
+};
+
+function CombatRollOutcomeSummary({ resolution }: { resolution: AttackResolution }) {
+  return (
+    <div className="rounded-xl border border-white/20 bg-black/40 p-4 space-y-2">
+      <h4 className="text-xs font-bold uppercase tracking-widest text-neutral-300">Attack Results</h4>
+      {resolution.outcomes.map((outcome) => (
+        <div
+          key={outcome.targetId}
+          className={`rounded-lg border px-3 py-2 ${
+            outcome.hit ? 'border-emerald-700/70 bg-emerald-950/40' : 'border-red-800/60 bg-red-950/35'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2 text-sm font-bold">
+            <span className="text-white">{outcome.targetName} (EVA {outcome.effectiveEva})</span>
+            <span className={outcome.hit ? 'text-emerald-300' : 'text-red-300'}>
+              {outcome.hit ? 'HIT' : 'MISS'}
+            </span>
+          </div>
+          {outcome.hit && (
+            <div className="mt-1 text-xs text-gray-200 tabular-nums">
+              {outcome.vigorLost} VG damage
+              {outcome.tmvAbsorbed > 0 ? ` · ${outcome.tmvAbsorbed} TVG absorbed` : ''}
+              {outcome.apBroken > 0 ? ` · ${outcome.apBroken} AP broken` : ''}
+            </div>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export default function CombatTracker({
   partyId,
+  partyName,
   userId,
   sharedChars,
   isLeader,
+  partyChat,
+  onPartyChatTabChange,
   incomingCombatSync,
   onBroadcastCombat,
   onSyncCharacterUpdate,
   onBroadcastVitals,
 }: {
   partyId: string;
+  partyName: string;
   userId: string;
   sharedChars: SharedCharacterEntry[];
   isLeader: boolean;
+  partyChat: ReactNode;
+  onPartyChatTabChange: (tab: 'chat' | 'log') => void;
   incomingCombatSync: CombatEncounterState | null;
   onBroadcastCombat: (state: CombatEncounterState) => void;
   onSyncCharacterUpdate: (char: Character) => void;
@@ -105,7 +162,7 @@ export default function CombatTracker({
     if (typeof window !== 'undefined') {
       try {
         const raw = window.localStorage.getItem(getCombatStorageKey(partyId));
-        if (raw) return JSON.parse(raw) as CombatEncounterState;
+        if (raw) return normalizeCombatEncounter(JSON.parse(raw));
       } catch {
         // ignore
       }
@@ -135,28 +192,19 @@ export default function CombatTracker({
 
   // Active combat UI state
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
-  const [abilityTabByCombatant, setAbilityTabByCombatant] = useState<Record<string, 'all' | 'class' | 'basic'>>({});
+  const [expandedAbilityIds, setExpandedAbilityIds] = useState<Set<string>>(new Set());
+  const [tvgAdjustmentByCombatant, setTvgAdjustmentByCombatant] = useState<Record<string, boolean>>({});
+  const [abilityTabByCombatant, setAbilityTabByCombatant] = useState<
+    Record<string, 'class' | 'discipline' | 'equipment' | 'basic'>
+  >({});
+  const [activityPanelTab, setActivityPanelTab] = useState<'combat' | 'chat' | 'party-log'>('combat');
   const [statusPickerFor, setStatusPickerFor] = useState<string | null>(null);
   const [statusKeyToAdd, setStatusKeyToAdd] = useState<CombatStatusKey>('bleeding');
   const [statusStacksInput, setStatusStacksInput] = useState<number>(1);
   const [addReinforcementOpen, setAddReinforcementOpen] = useState(false);
-  const [showLogs, setShowLogs] = useState(true);
 
   // Attack Resolver modal state
-  const [attackModal, setAttackModal] = useState<{
-    attackerId: string;
-    ability: CombatAbility | null;
-    weaponId: string;
-    targetIds: string[];
-    flanking: number;
-    isRanged: boolean;
-    distanceMod: number;
-    coverMod: number;
-    speedMod: number;
-    extraAcc: number;
-    extraDmg: number;
-    resolution: AttackResolution | null;
-  } | null>(null);
+  const [attackModal, setAttackModal] = useState<AttackModalState | null>(null);
   const [combatRollOverlay, setCombatRollOverlay] = useState<{
     session: ActiveRollSession;
     charName: string;
@@ -174,9 +222,10 @@ export default function CombatTracker({
   useEffect(() => {
     if (!incomingCombatSync) return;
     if (incomingCombatSync.updatedAt === encounter.updatedAt) return;
-    setEncounter(incomingCombatSync);
+    const normalized = normalizeCombatEncounter(incomingCombatSync);
+    setEncounter(normalized);
     try {
-      window.localStorage.setItem(getCombatStorageKey(partyId), JSON.stringify(incomingCombatSync));
+      window.localStorage.setItem(getCombatStorageKey(partyId), JSON.stringify(normalized));
     } catch {
       // ignore
     }
@@ -220,7 +269,6 @@ export default function CombatTracker({
     const baseData = safeCharacterData(entry.character.data);
     const nextVigor = updates.vigor ?? c.vigor;
     const nextTmv = updates.tmv ?? c.tmv;
-    const totalStoredVigor = nextVigor + Math.max(0, nextTmv);
     const nextStrain = updates.strain ?? c.strain;
     const nextDp = updates.dp ?? c.dp;
     const nextAp = updates.ap ?? c.ap;
@@ -229,7 +277,8 @@ export default function CombatTracker({
       ...baseData,
       trackers: {
         ...baseData.trackers,
-        vigor: totalStoredVigor,
+        vigor: nextVigor,
+        tvg: Math.max(0, nextTmv),
         strain: nextStrain,
         dp: nextDp,
         ap: nextAp,
@@ -248,7 +297,8 @@ export default function CombatTracker({
       onBroadcastVitals({
         character_id: entry.character.id,
         name: entry.character.name,
-        vigor: totalStoredVigor,
+        vigor: nextVigor,
+        tvg: Math.max(0, nextTmv),
         vigorMax: vigorMax(nextData),
         strain: nextStrain,
         strainMax: strainMax(nextData),
@@ -288,6 +338,9 @@ export default function CombatTracker({
         eva: quickEva,
         acc: 0,
         mov: 4,
+        acpMax: 3,
+        reactionMax: 1,
+        moveActionsMax: 1,
         resists: '',
         armourName: '',
       },
@@ -418,9 +471,9 @@ export default function CombatTracker({
         return {
           ...c,
           hasActed: false,
-          moveUsed: isProne ? true : false,
-          acpRemaining: isProne ? 1 : 3,
-          reactionUsed: false,
+          moveActionsRemaining: isProne ? 0 : c.moveActionsMax,
+          acpRemaining: isProne ? Math.max(0, c.acpMax - 2) : c.acpMax,
+          reactionsRemaining: isProne ? 0 : c.reactionMax,
         };
       });
 
@@ -475,25 +528,44 @@ export default function CombatTracker({
 
   const adjustCombatantVital = (
     combatant: Combatant,
-    field: 'vigor' | 'tmv' | 'strain' | 'dp' | 'ap',
-    delta: number
+    field: 'vigor' | 'strain' | 'dp' | 'ap',
+    delta: number,
+    adjustTvg = false
   ) => {
     let nextVal = 0;
-    if (field === 'vigor') nextVal = combatant.vigor + delta;
-    else if (field === 'tmv') nextVal = Math.max(0, combatant.tmv + delta);
-    else if (field === 'strain') nextVal = Math.max(0, combatant.strain + delta);
+    let nextVigor = combatant.vigor;
+    let nextTvg = combatant.tmv;
+    if (field === 'vigor') {
+      if (adjustTvg) {
+        nextTvg = Math.max(0, combatant.tmv + delta);
+        nextVal = nextTvg;
+      } else {
+        const absorbed = delta < 0 ? Math.min(combatant.tmv, -delta) : 0;
+        nextTvg = combatant.tmv - absorbed;
+        nextVigor = Math.max(
+          -combatant.vigorMax,
+          Math.min(combatant.vigorMax, combatant.vigor + delta + absorbed)
+        );
+        nextVal = nextVigor;
+      }
+    } else if (field === 'strain') nextVal = Math.max(0, combatant.strain + delta);
     else if (field === 'dp') nextVal = Math.max(0, combatant.dp + delta);
     else if (field === 'ap') nextVal = Math.max(0, combatant.ap + delta);
 
+    const updates = field === 'vigor'
+      ? adjustTvg
+        ? { tmv: nextTvg }
+        : { vigor: nextVigor, tmv: nextTvg }
+      : { [field]: nextVal };
     commitEncounter((prev) => ({
       ...prev,
       combatants: prev.combatants.map((c) =>
-        c.id === combatant.id ? { ...c, [field]: nextVal } : c
+        c.id === combatant.id ? { ...c, ...updates } : c
       ),
     }));
 
     if (combatant.kind === 'pc') {
-      syncPcStatsToDb(combatant, { [field]: nextVal });
+      syncPcStatsToDb(combatant, updates);
     }
   };
 
@@ -516,7 +588,7 @@ export default function CombatTracker({
         return {
           ...c,
           statuses: nextStatuses,
-          reactionUsed: key === 'prone' ? true : c.reactionUsed,
+          reactionsRemaining: key === 'prone' ? 0 : c.reactionsRemaining,
         };
       }),
     }));
@@ -532,10 +604,53 @@ export default function CombatTracker({
     }));
   };
 
+  const adjustActionResource = (
+    combatantId: string,
+    resource: 'acp' | 'reaction' | 'move',
+    delta: -1 | 1
+  ) => {
+    commitEncounter((prev) => ({
+      ...prev,
+      combatants: prev.combatants.map((c) => {
+        if (c.id !== combatantId) return c;
+        if (resource === 'acp') {
+          return { ...c, acpRemaining: Math.max(0, Math.min(c.acpMax, c.acpRemaining + delta)) };
+        }
+        if (resource === 'reaction') {
+          return {
+            ...c,
+            reactionsRemaining: Math.max(0, Math.min(c.reactionMax, c.reactionsRemaining + delta)),
+          };
+        }
+        return {
+          ...c,
+          moveActionsRemaining: Math.max(
+            0,
+            Math.min(c.moveActionsMax, c.moveActionsRemaining + delta)
+          ),
+        };
+      }),
+    }));
+  };
+
+  const canUseCombatAbility = (combatant: Combatant, ability: CombatAbility): boolean => {
+    if (ability.locked) return false;
+    const hasFractured = combatant.statuses.some((s) => s.key === 'fractured');
+    const cost = parseAbilityAcpCost(ability.speed, hasFractured);
+    const isActiveActor = encounter.activeCombatantId === combatant.id;
+    if (!isActiveActor && !isOffTurnCombatAbility(ability.speed)) return false;
+    return cost.isReaction
+      ? combatant.reactionsRemaining > 0
+      : combatant.acpRemaining >= cost.acp;
+  };
+
   const handleUseNonAttackAbility = (combatant: Combatant, ab: CombatAbility) => {
+    if (!canUseCombatAbility(combatant, ab)) return;
     const hasFractured = combatant.statuses.some((s) => s.key === 'fractured');
     const cost = parseAbilityAcpCost(ab.speed, hasFractured);
-    const nextAcp = Math.max(0, combatant.acpRemaining - cost.acp);
+    const nextAcp = cost.isReaction
+      ? combatant.acpRemaining
+      : Math.max(0, combatant.acpRemaining - cost.acp);
     const nextStrain = combatant.strain + Math.max(0, ab.snCost || 0);
 
     commitEncounter((prev) => ({
@@ -545,7 +660,9 @@ export default function CombatTracker({
           ? {
               ...c,
               acpRemaining: nextAcp,
-              reactionUsed: cost.isReaction ? true : c.reactionUsed,
+              reactionsRemaining: cost.isReaction
+                ? Math.max(0, c.reactionsRemaining - 1)
+                : c.reactionsRemaining,
               strain: nextStrain,
             }
           : c
@@ -568,6 +685,9 @@ export default function CombatTracker({
   };
 
   const openAttackResolver = (attacker: Combatant, ability: CombatAbility | null) => {
+    if (ability ? !canUseCombatAbility(attacker, ability) : encounter.activeCombatantId !== attacker.id) {
+      return;
+    }
     const weapons = attacker.equipmentList.filter(
       (e) => e.slot === 'mainHand' || e.slot === 'offHand' || (e.dmg && String(e.dmg).trim() !== '')
     );
@@ -590,7 +710,37 @@ export default function CombatTracker({
       speedMod: 0,
       extraAcc: 0,
       extraDmg: 0,
-      resolution: null,
+    });
+  };
+
+  const resolveAttackSession = (
+    session: ActiveRollSession,
+    attack: AttackModalState
+  ): AttackResolution | null => {
+    const attacker = encounter.combatants.find((c) => c.id === attack.attackerId);
+    if (!attacker) return null;
+    const weapon = attacker.equipmentList.find((item) => item.id === attack.weaponId) || null;
+    const targets = encounter.combatants.filter((c) => attack.targetIds.includes(c.id));
+    if (targets.length === 0) return null;
+    const manualDice: [number, number, number] = [
+      session.dice[0]?.value || 1,
+      session.dice[1]?.value || 1,
+      session.dice[2]?.value || 1,
+    ];
+    const rangedModifier = attack.isRanged
+      ? attack.distanceMod + attack.coverMod + attack.speedMod
+      : 0;
+    return resolveCombatAttack({
+      attacker,
+      ability: attack.ability,
+      weapon,
+      targets,
+      isRanged: attack.isRanged,
+      flankingExtraEnemies: attack.flanking,
+      rangedModifier,
+      extraAcc: attack.extraAcc + (session.destinyApplied?.bonus || 0),
+      extraDmg: attack.extraDmg,
+      manualDice,
     });
   };
 
@@ -598,17 +748,35 @@ export default function CombatTracker({
     if (!attackModal) return;
     const attacker = encounter.combatants.find((c) => c.id === attackModal.attackerId);
     if (!attacker) return;
+    if (attackModal.ability
+      ? !canUseCombatAbility(attacker, attackModal.ability)
+      : encounter.activeCombatantId !== attacker.id) {
+      return;
+    }
     const targets = encounter.combatants.filter((c) => attackModal.targetIds.includes(c.id));
     if (targets.length === 0) return;
 
     const rangedModifier = attackModal.isRanged
       ? attackModal.distanceMod + attackModal.coverMod + attackModal.speedMod
       : 0;
+    const modifiers = calculateCombatAttackModifiers({
+      attacker,
+      ability: attackModal.ability,
+      isRanged: attackModal.isRanged,
+      flankingExtraEnemies: attackModal.flanking,
+      rangedModifier,
+      extraAcc: attackModal.extraAcc,
+      extraDmg: attackModal.extraDmg,
+    });
     const baseModifiers = [
       { label: 'Class Rank', value: attacker.classRank },
-      { label: 'Accuracy', value: attacker.acc },
-      { label: 'Ability / Mod', value: (parseSignedMod(attackModal.ability?.acc) + attackModal.extraAcc + rangedModifier) },
-      { label: 'Flanking', value: attackModal.flanking },
+      { label: 'Base ACC', value: modifiers.baseAcc },
+      { label: 'Ability ACC', value: modifiers.abilityAccMod },
+      { label: 'Flanking ACC', value: modifiers.flankAcc },
+      { label: 'Ranged ACC', value: modifiers.rangedAcc },
+      { label: 'Bonus ACC', value: modifiers.extraAcc },
+      { label: 'Status Penalty', value: -modifiers.statusPenalty },
+      { label: 'Armour Penalty', value: -modifiers.armourPenalty },
     ].filter((modifier) => modifier.value !== 0);
 
     const session = createRollSession({
@@ -641,30 +809,25 @@ export default function CombatTracker({
     });
   };
 
-  const applyAttackResolution = async () => {
-    if (!attackModal?.resolution) return;
+  const applyAttackResolution = async (res: AttackResolution) => {
+    if (!attackModal) return;
     const attacker = encounter.combatants.find((c) => c.id === attackModal.attackerId);
     if (!attacker) return;
+    if (
+      attackModal.ability
+        ? !canUseCombatAbility(attacker, attackModal.ability)
+        : encounter.activeCombatantId !== attacker.id
+    ) return;
 
-    const res = attackModal.resolution;
     const hasFractured = attacker.statuses.some((s) => s.key === 'fractured');
     const cost = parseAbilityAcpCost(attackModal.ability?.speed, hasFractured);
-    const nextAcp = Math.max(0, attacker.acpRemaining - cost.acp);
+    const nextAcp = cost.isReaction
+      ? attacker.acpRemaining
+      : Math.max(0, attacker.acpRemaining - cost.acp);
     const nextStrain = attacker.strain + Math.max(0, attackModal.ability?.snCost || 0);
 
     const outcomeByTargetId = new Map(res.outcomes.map((o) => [o.targetId, o]));
     const updatedPcs: { combatant: Combatant; updates: { vigor?: number; tmv?: number; strain?: number; ap?: number } }[] = [];
-
-    const logLines: string[] = [];
-    for (const o of res.outcomes) {
-      if (o.hit) {
-        logLines.push(
-          `${attacker.name} hit ${o.targetName} (${res.totalRoll} vs EVA ${o.effectiveEva}, +${o.overflow} overflow) → ${o.vigorLost} VG DMG${o.tmvAbsorbed > 0 ? `, ${o.tmvAbsorbed} TMV` : ''}${o.apBroken > 0 ? `, -${o.apBroken} AP` : ''}`
-        );
-      } else {
-        logLines.push(`${attacker.name} missed ${o.targetName} (${res.totalRoll} vs EVA ${o.effectiveEva})`);
-      }
-    }
 
     commitEncounter((prev) => {
       const nextCombatants = prev.combatants.map((c) => {
@@ -672,7 +835,9 @@ export default function CombatTracker({
           const updatedAttacker = {
             ...c,
             acpRemaining: nextAcp,
-            reactionUsed: cost.isReaction ? true : c.reactionUsed,
+            reactionsRemaining: cost.isReaction
+              ? Math.max(0, c.reactionsRemaining - 1)
+              : c.reactionsRemaining,
             strain: nextStrain,
           };
           if (c.kind === 'pc' && (attackModal.ability?.snCost || 0) > 0) {
@@ -706,13 +871,24 @@ export default function CombatTracker({
         };
       });
 
-      const newLogEntries: CombatLogEntry[] = logLines.map((text, idx) => ({
+      const newLogEntries: CombatLogEntry[] = res.outcomes.map((outcome, idx) => {
+        const target = prev.combatants.find((combatant) => combatant.id === outcome.targetId);
+        const text = outcome.hit
+          ? `${attacker.name} hit ${outcome.targetName} (${res.totalRoll} vs EVA ${outcome.effectiveEva}, +${outcome.overflow} overflow) → ${outcome.vigorLost} VG DMG${outcome.tmvAbsorbed > 0 ? `, ${outcome.tmvAbsorbed} TVG` : ''}${outcome.apBroken > 0 ? `, -${outcome.apBroken} AP` : ''}`
+          : `${attacker.name} missed ${outcome.targetName} (${res.totalRoll} vs EVA ${outcome.effectiveEva})`;
+        const tone = !outcome.hit
+          ? 'miss'
+          : target?.side === 'ally' && outcome.vigorLost > 0
+          ? 'damage'
+          : 'hit';
+        return {
         id: `log-atk-${Date.now()}-${idx}`,
         round: prev.round,
         text,
-        tone: res.outcomes.some((o) => o.hit) ? 'hit' : 'miss',
+        tone,
         createdAt: new Date().toISOString(),
-      }));
+        };
+      });
 
       return {
         ...prev,
@@ -721,11 +897,11 @@ export default function CombatTracker({
       };
     });
 
+    setAttackModal(null);
+
     for (const item of updatedPcs) {
       await syncPcStatsToDb(item.combatant, item.updates);
     }
-
-    setAttackModal(null);
   };
 
   const allies = useMemo(() => encounter.combatants.filter((c) => c.side === 'ally'), [encounter.combatants]);
@@ -739,54 +915,91 @@ export default function CombatTracker({
   const renderCombatantCard = (c: Combatant) => {
     const isCurrentTurn = encounter.activeCombatantId === c.id;
     const isExpanded = expandedIds.has(c.id);
-    const hasFractured = c.statuses.some((s) => s.key === 'fractured');
     const effectiveEva = getEffectiveEva(c);
-    const activeAbTab = abilityTabByCombatant[c.id] || 'all';
+    const activeAbTab = abilityTabByCombatant[c.id] || 'class';
+    const quickAttackAbility = c.abilities.find((a) => a.type === 'attack') || null;
+    const canQuickAttack = quickAttackAbility
+      ? canUseCombatAbility(c, quickAttackAbility)
+      : isCurrentTurn;
     const filteredAbilities = c.abilities.filter((a) => {
-      if (activeAbTab === 'class') return a.sourceKind === 'class' || a.sourceKind === 'discipline' || a.sourceKind === 'npc';
-      if (activeAbTab === 'basic') return a.sourceKind === 'basic';
-      return true;
+      if (activeAbTab === 'class') return a.sourceKind === 'class' || a.sourceKind === 'npc';
+      return a.sourceKind === activeAbTab;
     });
 
     const isDown = c.vigor <= 0;
+    const renderCombatStat = (label: string, value: string | number) => (
+      <div className="min-h-10 min-w-0 bg-black/30 border border-gray-700/60 rounded p-1.5 flex flex-col items-center justify-center gap-1 text-center text-[11px] leading-none">
+        <span className="font-bold uppercase tracking-wider text-[9px] text-gray-400">{label}</span>
+        <span className="font-sans font-bold tabular-nums text-gray-100">{value}</span>
+      </div>
+    );
+    const renderActionBoxes = (
+      resource: 'acp' | 'reaction' | 'move',
+      symbol: string,
+      count: number,
+      remaining: number,
+      label: string
+    ) => (
+      <span className="inline-flex items-center gap-0.5" aria-label={`${label}: ${remaining} of ${count} remaining`}>
+        {Array.from({ length: count }, (_, index) => {
+          const available = index < remaining;
+          return (
+            <button
+              key={`${resource}-${index}`}
+              type="button"
+              onClick={(event) => {
+                event.stopPropagation();
+                adjustActionResource(c.id, resource, available ? -1 : 1);
+              }}
+              className="h-5 min-w-5 px-1 rounded-sm border text-[9px] font-extrabold leading-none transition-all"
+              style={available
+                ? {
+                    color: 'var(--rev-accent-on-fill)',
+                    backgroundColor: 'var(--rev-accent)',
+                    borderColor: 'var(--rev-accent-border)',
+                  }
+                : {
+                    color: '#fca5a5',
+                    backgroundColor: '#450a0a',
+                    borderColor: '#991b1b',
+                  }}
+              title={`${label} ${index + 1}: ${available ? 'available' : 'spent'}`}
+              aria-label={`${label} ${index + 1}: ${available ? 'available' : 'spent'}`}
+            >
+              {symbol}
+            </button>
+          );
+        })}
+      </span>
+    );
 
     return (
       <div
         key={c.id}
-        className={`sheet-panel transition-all overflow-hidden ${isDown ? 'opacity-75' : ''}`}
+        onClick={(event) => {
+          if (event.target instanceof Element && event.target.closest('button, input, select, textarea, a, [role="button"]')) {
+            return;
+          }
+          toggleExpand(c.id);
+        }}
+        className={`sheet-panel transition-all overflow-hidden ${
+          isDown ? 'opacity-75' : ''
+        } ${isCurrentTurn ? 'border-emerald-400 ring-2 ring-emerald-400/70 shadow-lg shadow-emerald-950/30' : ''} cursor-pointer`}
         style={{
-          borderColor: isCurrentTurn ? 'var(--rev-accent)' : undefined,
-          boxShadow: isCurrentTurn ? '0 0 0 1px var(--rev-accent)' : undefined,
+          borderColor: isCurrentTurn ? '#34d399' : undefined,
         }}
       >
         {/* Collapsed Compact Header Row */}
         <div
-          onClick={() => toggleExpand(c.id)}
-          className="px-3.5 py-2.5 flex flex-col gap-2 cursor-pointer hover:bg-white/[0.02] transition-colors"
+          className="px-3.5 py-2.5 flex flex-col gap-2 hover:bg-white/[0.02] transition-colors"
         >
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0 flex-1">
-              <span
-                className={`w-2 h-2 rounded-full shrink-0 ${
-                  isCurrentTurn
-                    ? 'bg-emerald-400 animate-pulse'
-                    : c.hasActed
-                    ? 'bg-gray-600'
-                    : c.side === 'ally'
-                    ? 'bg-sky-400'
-                    : 'bg-red-500'
-                }`}
-              />
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2 flex-wrap">
                   <span className="font-spectral font-bold text-base truncate" style={{ color: 'var(--rev-text-bright)' }}>
                     {c.name}
                   </span>
-                  {isCurrentTurn && (
-                    <span className="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider bg-emerald-950/80 border border-emerald-600 text-emerald-300">
-                      Active Turn
-                    </span>
-                  )}
                   {c.hasActed && !isCurrentTurn && (
                     <span className="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider bg-black/40 border border-gray-700 text-gray-400">
                       Acted
@@ -794,16 +1007,17 @@ export default function CombatTracker({
                   )}
                 </div>
                 <div className="text-[11px] truncate" style={{ color: 'var(--rev-text-muted)' }}>
-                  {c.subtitle} · EVA <strong style={{ color: 'var(--rev-text-bright)' }}>{effectiveEva}</strong>
-                  {c.statuses.some((s) => s.key === 'unaware') ? ' (Unaware)' : ''}
+                  {c.subtitle}
                 </div>
               </div>
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0" onClick={(e) => e.stopPropagation()}>
-              {!isCurrentTurn && !c.hasActed && (
+              {!c.hasActed && (
                 <button
                   type="button"
+                  aria-pressed={isCurrentTurn}
+                  disabled={isCurrentTurn}
                   onClick={() =>
                     commitEncounter((prev) => ({
                       ...prev,
@@ -811,17 +1025,22 @@ export default function CombatTracker({
                       activeCombatantId: c.id,
                     }))
                   }
-                  className="px-2 py-1 rounded text-[10px] font-bold uppercase tracking-wider rev-btn-secondary"
-                  title="Make this combatant the actor"
+                  className={`px-2 py-1 rounded text-[10px] font-bold uppercase tracking-wider ${
+                    isCurrentTurn
+                      ? 'border border-emerald-500 bg-emerald-950/80 text-emerald-200'
+                      : 'rev-btn-secondary'
+                  }`}
+                  title={isCurrentTurn ? 'Current active actor' : 'Activate this combatant'}
                 >
-                  Make Actor
+                  {isCurrentTurn ? 'Active' : 'Activate'}
                 </button>
               )}
               <button
                 type="button"
-                onClick={() => openAttackResolver(c, c.abilities.find((a) => a.type === 'attack') || null)}
-                className="px-2 py-1 rounded text-[10px] font-bold uppercase tracking-wider rev-btn-primary"
-                title="Make an attack roll"
+                onClick={() => openAttackResolver(c, quickAttackAbility)}
+                disabled={!canQuickAttack}
+                className="px-2 py-1 rounded text-[10px] font-bold uppercase tracking-wider rev-btn-primary disabled:opacity-40"
+                title={!canQuickAttack ? 'Select this combatant as the active actor to attack' : 'Make an attack roll'}
               >
                 Attack
               </button>
@@ -837,110 +1056,34 @@ export default function CombatTracker({
             </div>
           </div>
 
-          {/* Compact Vitals & Turn Economy Strip */}
-          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className={`px-1.5 py-0.5 rounded bg-black/35 border border-gray-700/80 font-bold ${
-                c.vigor <= -c.vigorMax
-                  ? 'rev-keep-color text-gray-400 border-gray-600'
-                  : c.vigor <= 0
-                  ? 'rev-keep-color bg-red-950/70 border-red-800 text-red-400'
-                  : c.vigor <= c.vigorMax / 2
-                  ? 'rev-keep-color bg-red-950/45 border-red-900/70 text-red-300'
-                  : 'rev-keep-color bg-red-950/25 border-red-900/50 text-red-200'
-              }`}>
-                VG {c.vigor}/{c.vigorMax}
-              </span>
-              {c.tmv > 0 && (
-                <span className="px-1.5 py-0.5 rounded bg-teal-950/70 border border-teal-700 text-teal-300 font-bold">
-                  +{c.tmv} TMV
-                </span>
-              )}
-              <span className={`px-1.5 py-0.5 rounded bg-black/35 border border-gray-700/80 font-bold ${
-                c.strain >= c.strainMax * 2
-                  ? 'rev-keep-color bg-purple-950/70 border-purple-700 text-purple-300'
-                  : c.strain >= c.strainMax
-                  ? 'rev-keep-color bg-blue-950/70 border-blue-700 text-blue-300'
-                  : 'rev-keep-color bg-blue-950/35 border-blue-900/60 text-blue-200'
-              }`}>
-                SN {c.strain}/{c.strainMax}
-              </span>
-              {c.dpMax > 0 && (
-                <span className={`px-1.5 py-0.5 rounded bg-black/35 border border-gray-700/80 font-bold ${
-                  c.dp >= c.dpMax
-                    ? 'rev-keep-color bg-cyan-950/70 border-cyan-700 text-cyan-300'
-                    : c.dp >= c.dpMax / 2
-                    ? 'rev-keep-color bg-yellow-950/60 border-yellow-700 text-yellow-300'
-                    : 'rev-keep-color bg-yellow-950/25 border-yellow-900/60 text-yellow-200'
-                }`}>
-                  DP {c.dp}/{c.dpMax}
-                </span>
-              )}
-              <span className={`px-1.5 py-0.5 rounded bg-black/35 border border-gray-700/80 font-bold ${
-                c.apMax > 0 && c.ap < c.apMax
-                  ? 'rev-keep-color bg-amber-950/60 border-amber-700 text-amber-300'
-                  : c.ap > c.apMax
-                  ? 'rev-keep-color bg-cyan-950/70 border-cyan-700 text-cyan-300'
-                  : 'rev-keep-color bg-cyan-950/35 border-cyan-900/60 text-cyan-200'
-              }`}>
-                AP {c.ap}/{c.apMax}
-              </span>
-            </div>
+          <div className="flex h-5 items-center justify-end">
+            <span className="inline-flex items-center gap-1" aria-label="Action resources">
+              {renderActionBoxes('reaction', '<', c.reactionMax, c.reactionsRemaining, 'Reaction')}
+              <span aria-hidden="true" className="text-gray-500 text-xs">|</span>
+              {renderActionBoxes('acp', '>', c.acpMax, c.acpRemaining, 'Action point')}
+              <span aria-hidden="true" className="text-gray-500 text-xs">|</span>
+              {renderActionBoxes('move', 'Move', c.moveActionsMax, c.moveActionsRemaining, 'Move action')}
+            </span>
+          </div>
 
-            <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
-              <button
-                type="button"
-                onClick={() =>
-                  commitEncounter((prev) => ({
-                    ...prev,
-                    combatants: prev.combatants.map((x) => (x.id === c.id ? { ...x, moveUsed: !x.moveUsed } : x)),
-                  }))
-                }
-                className={`px-1.5 py-0.5 rounded text-[10px] font-bold border transition-colors ${
-                  c.moveUsed ? 'bg-black/40 border-gray-800 text-gray-500 line-through' : 'bg-emerald-950/50 border-emerald-700/70 text-emerald-300'
-                }`}
-                title="Toggle 1 Movement Action"
-              >
-                Move
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  commitEncounter((prev) => ({
-                    ...prev,
-                    combatants: prev.combatants.map((x) =>
-                      x.id === c.id ? { ...x, acpRemaining: (x.acpRemaining + 3) % 4 } : x
-                    ),
-                  }))
-                }
-                className={`px-1.5 py-0.5 rounded text-[10px] font-bold border transition-colors ${
-                  c.acpRemaining === 0 ? 'bg-black/40 border-gray-800 text-gray-500' : 'bg-amber-950/50 border-amber-700/70 text-amber-300'
-                }`}
-                title="Click to cycle remaining ACP (0–3)"
-              >
-                ACP {c.acpRemaining}/3
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  commitEncounter((prev) => ({
-                    ...prev,
-                    combatants: prev.combatants.map((x) => (x.id === c.id ? { ...x, reactionUsed: !x.reactionUsed } : x)),
-                  }))
-                }
-                className={`px-1.5 py-0.5 rounded text-[10px] font-bold border transition-colors ${
-                  c.reactionUsed ? 'bg-black/40 border-gray-800 text-gray-500 line-through' : 'bg-sky-950/50 border-sky-700/70 text-sky-300'
-                }`}
-                title="Toggle 1 Reaction"
-              >
-                React
-              </button>
+          {/* Combat Vitals & Turn Economy */}
+          <div className="space-y-2 text-[11px] tabular-nums">
+            <div className="grid grid-cols-2 sm:grid-cols-4 2xl:grid-cols-7 gap-3">
+              <div className="flex flex-col gap-1 min-w-0">
+                <CompactVitalMeter kind="vigor" label="VG" current={c.vigor} max={c.vigorMax} temporaryVigor={c.tmv} />
+              </div>
+              <CompactVitalMeter kind="strain" label="SN" current={c.strain} max={c.strainMax} />
+              {c.dpMax > 0 && <CompactVitalMeter kind="dp" label="DP" current={c.dp} max={c.dpMax} />}
+              {renderCombatStat('AP', c.ap)}
+              {renderCombatStat('EVA', effectiveEva)}
+              {renderCombatStat('ACC', formatSignedModifier(c.acc))}
+              {renderCombatStat('MOV', c.mov)}
             </div>
           </div>
 
           {/* Active Status Effect Badges */}
           {c.statuses.length > 0 && (
-            <div className="flex flex-wrap gap-1 pt-0.5" onClick={(e) => e.stopPropagation()}>
+            <div className="flex flex-wrap gap-1 pt-0.5">
               {c.statuses.map((st) => {
                 const meta = COMBAT_STATUS_CATALOG.find((m) => m.key === st.key);
                 return (
@@ -970,36 +1113,64 @@ export default function CombatTracker({
         {isExpanded && (
           <div className="border-t rev-divider rev-inset p-3.5 space-y-3 text-xs">
             {/* 1. Quick Vitals & Status Steppers */}
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
               {(
                 [
-                  { field: 'vigor', label: 'Vigor', val: c.vigor, max: c.vigorMax },
-                  { field: 'tmv', label: 'TMV', val: c.tmv, max: null },
-                  { field: 'strain', label: 'Strain', val: c.strain, max: c.strainMax },
-                  { field: 'ap', label: 'Armour AP', val: c.ap, max: c.apMax },
-                  { field: 'dp', label: 'Destiny DP', val: c.dp, max: c.dpMax },
+                  { field: 'vigor', label: 'VG' },
+                  { field: 'strain', label: 'SN' },
+                  { field: 'ap', label: 'AP' },
+                  { field: 'dp', label: 'DP' },
                 ] as const
               ).map((item) => (
-                <div key={item.field} className="bg-black/30 border border-gray-700/60 rounded p-1.5 flex flex-col items-center gap-1">
-                  <span className="text-[9px] font-bold uppercase tracking-wider" style={{ color: 'var(--rev-text-muted)' }}>
-                    {item.label}
-                  </span>
-                  <div className="flex items-center gap-1.5 tabular-nums">
+                <div key={item.field} className="bg-black/30 border border-gray-700/60 rounded p-1.5 flex flex-col gap-1.5">
+                  <div className="h-4 flex items-center">
+                    {item.field === 'vigor' && (
+                      <label
+                        onClick={(event) => event.stopPropagation()}
+                        className="inline-flex items-center gap-1 text-[9px] font-semibold text-gray-400 cursor-pointer"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={tvgAdjustmentByCombatant[c.id] || false}
+                          onChange={(event) => setTvgAdjustmentByCombatant((prev) => ({
+                            ...prev,
+                            [c.id]: event.target.checked,
+                          }))}
+                          className="h-3 w-3 rounded"
+                          style={{ accentColor: '#76a5af' }}
+                          aria-label={`Adjust ${c.name} Temporary Vigor`}
+                        />
+                        TVG
+                      </label>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2 tabular-nums">
                     <button
                       type="button"
-                      onClick={() => adjustCombatantVital(c, item.field, -1)}
-                      className="w-5 h-5 rounded bg-gray-800 hover:bg-gray-700 text-gray-200 font-bold"
+                      onClick={() => adjustCombatantVital(
+                        c,
+                        item.field,
+                        -1,
+                        item.field === 'vigor' && Boolean(tvgAdjustmentByCombatant[c.id])
+                      )}
+                      className="w-6 h-6 justify-self-start rounded bg-gray-800 hover:bg-gray-700 text-gray-200 font-bold"
+                      aria-label={`Decrease ${item.label}`}
                     >
                       −
                     </button>
-                    <span className="font-bold text-xs text-white">
-                      {item.val}
-                      {item.max !== null ? <span className="text-[10px] text-gray-500">/{item.max}</span> : null}
+                    <span className="text-center font-bold uppercase tracking-wider text-gray-300 text-[10px]">
+                      {item.label}
                     </span>
                     <button
                       type="button"
-                      onClick={() => adjustCombatantVital(c, item.field, 1)}
-                      className="w-5 h-5 rounded bg-gray-800 hover:bg-gray-700 text-gray-200 font-bold"
+                      onClick={() => adjustCombatantVital(
+                        c,
+                        item.field,
+                        1,
+                        item.field === 'vigor' && Boolean(tvgAdjustmentByCombatant[c.id])
+                      )}
+                      className="w-6 h-6 justify-self-end rounded bg-gray-800 hover:bg-gray-700 text-gray-200 font-bold"
+                      aria-label={`Increase ${item.label}`}
                     >
                       +
                     </button>
@@ -1012,10 +1183,6 @@ export default function CombatTracker({
             <div className="flex flex-wrap items-center justify-between gap-2 bg-black/20 rounded px-2.5 py-2 border border-gray-700/40">
               <div className="flex items-center gap-2 text-[11px]" style={{ color: 'var(--rev-text-muted)' }}>
                 <span>Rank <strong className="text-white">{c.classRank}</strong></span>
-                <span>·</span>
-                <span>ACC <strong className="text-white">{c.acc >= 0 ? `+${c.acc}` : c.acc}</strong></span>
-                <span>·</span>
-                <span>MOV <strong className="text-white">{c.mov}</strong></span>
                 {c.resists && (
                   <>
                     <span>·</span>
@@ -1081,25 +1248,6 @@ export default function CombatTracker({
                 <span className="text-[10px] font-bold uppercase tracking-widest" style={{ color: 'var(--rev-text-muted)' }}>
                   Current Equipment
                 </span>
-                <div className="flex items-center gap-1">
-                  {(['1H', '2H'] as const).map((mode) => (
-                    <button
-                      key={mode}
-                      type="button"
-                      onClick={() =>
-                        commitEncounter((prev) => ({
-                          ...prev,
-                          combatants: prev.combatants.map((x) => (x.id === c.id ? { ...x, mainHandMode: mode } : x)),
-                        }))
-                      }
-                      className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
-                        c.mainHandMode === mode ? 'rev-btn-primary' : 'rev-btn-secondary opacity-70'
-                      }`}
-                    >
-                      {mode}
-                    </button>
-                  ))}
-                </div>
               </div>
 
               {c.equipmentList.length === 0 ? (
@@ -1111,7 +1259,13 @@ export default function CombatTracker({
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5">
                           <span className="text-[9px] uppercase font-bold tracking-wider px-1 py-0.2 rounded bg-gray-800 text-gray-400">
-                            {eq.slot === 'mainHand' ? 'Main' : eq.slot === 'offHand' ? 'Off' : eq.slot === 'armour' ? 'Armour' : 'Extra'}
+                            {eq.slot === 'mainHand'
+                              ? `Main Hand · ${c.mainHandMode}`
+                              : eq.slot === 'offHand'
+                              ? 'Off Hand'
+                              : eq.slot === 'armour'
+                              ? 'Armour'
+                              : 'Extra'}
                           </span>
                           <span className="font-semibold truncate text-gray-100">{eq.name}</span>
                         </div>
@@ -1122,7 +1276,7 @@ export default function CombatTracker({
                         )}
                       </div>
                       <div className="text-[10px] font-bold tabular-nums shrink-0 text-right">
-                        {eq.dmg && <div className="text-red-300">DMG {parseWeaponDamage(eq.dmg, c.mainHandMode)}</div>}
+                        {eq.dmg && <div className="text-red-300">DMG {parseWeaponDamage(eq.dmg, eq.slot === 'mainHand' ? c.mainHandMode : '1H')}</div>}
                         {eq.ap ? <div className="text-cyan-300">AP {eq.ap}</div> : null}
                       </div>
                     </div>
@@ -1138,7 +1292,7 @@ export default function CombatTracker({
                   Active Abilities ({filteredAbilities.length})
                 </span>
                 <div className="flex items-center gap-1">
-                  {(['all', 'class', 'basic'] as const).map((tab) => (
+                  {(['class', 'discipline', 'equipment', 'basic'] as const).map((tab) => (
                     <button
                       key={tab}
                       type="button"
@@ -1147,67 +1301,116 @@ export default function CombatTracker({
                         activeAbTab === tab ? 'rev-btn-primary' : 'rev-btn-secondary opacity-70'
                       }`}
                     >
-                      {tab === 'all' ? 'All' : tab === 'class' ? 'Unique' : 'Basic'}
+                      {tab === 'class' ? 'Class' : tab === 'discipline' ? 'Discipline' : tab === 'equipment' ? 'Equipment' : 'Basic'}
                     </button>
                   ))}
                 </div>
               </div>
 
-              <div className="space-y-1.5 max-h-60 overflow-y-auto pr-1 custom-scrollbar">
+              <div className="space-y-1.5 pr-1">
                 {filteredAbilities.map((ab) => {
                   const speedData = ab.speed ? getSpeedData(ab.speed, ab.upkeep) : null;
-                  const cost = parseAbilityAcpCost(ab.speed, hasFractured);
                   const isAttack = ab.type === 'attack';
+                  const rawRange = ab.range?.trim() || '';
+                  const rangeLabel = rawRange.toLowerCase() === 'none'
+                    ? (ab.sourceKind === 'discipline' ? 'Self' : '')
+                    : rawRange;
+                  const abilityKey = `${c.id}:${ab.id}`;
+                  const isAbilityExpanded = expandedAbilityIds.has(abilityKey);
+                  const canUse = canUseCombatAbility(c, ab);
+                  const abilityStats = [
+                    { label: 'Strain', value: `${ab.snCost} SN` },
+                    ...(ab.acc ? [{ label: 'Accuracy', value: `${ab.acc} ACC` }] : []),
+                    ...(ab.dmg ? [{ label: 'Damage', value: `${ab.dmg} DMG` }] : []),
+                    ...(ab.eva ? [{ label: 'Evasion', value: `${ab.eva} EVA` }] : []),
+                    ...(ab.requirement ? [{ label: 'Requires', value: ab.requirement }] : []),
+                  ];
 
                   return (
                     <div
                       key={ab.id}
-                      className={`bg-black/25 border border-gray-700/60 rounded px-2.5 py-2 flex flex-col gap-1 ${
+                      className={`bg-gray-900 border ${
+                        isAbilityExpanded
+                          ? 'border-[var(--rev-accent-border)] ring-1 ring-[var(--rev-accent-soft)] shadow-md'
+                          : 'border-gray-700'
+                      } rounded-lg transition-all duration-200 ${
                         ab.locked ? 'opacity-45' : ''
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                          <span className="font-bold text-gray-100 truncate">{ab.name}</span>
-                          <span className={`rev-ability-pill ${getTypeStyle(ab.type)}`}>{ab.type}</span>
-                          <SpeedTagPills speedData={speedData} />
-                          {ab.snCost > 0 && (
-                            <span className="rev-ability-pill bg-blue-950/60 border-blue-700 text-blue-300">
-                              {ab.snCost} SN
-                            </span>
-                          )}
-                          {ab.acc && (
-                            <span className="rev-ability-pill bg-green-950/60 border-green-700 text-green-300">
-                              {ab.acc} ACC
-                            </span>
-                          )}
-                          {ab.dmg && (
-                            <span className="rev-ability-pill bg-red-950/60 border-red-700 text-red-300">
-                              {ab.dmg} DMG
-                            </span>
-                          )}
+                      <div
+                        className={`flex flex-col sm:flex-row sm:items-center p-2 select-none transition-colors cursor-pointer hover:bg-gray-800/50 ${
+                          isAbilityExpanded ? 'rounded-t-lg' : 'rounded-lg'
+                        } gap-2`}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          setExpandedAbilityIds((previous) => {
+                            const next = new Set(previous);
+                            if (next.has(abilityKey)) next.delete(abilityKey);
+                            else next.add(abilityKey);
+                            return next;
+                          });
+                        }}
+                      >
+                        <div className="flex items-center gap-2 w-full sm:w-auto shrink-0">
+                          <div className="w-full sm:w-[220px] shrink-0 bg-gray-800 border border-gray-600 rounded-md py-1.5 px-2 text-sm font-bold text-gray-200 flex justify-between items-center">
+                            <span className="truncate">{ab.name}</span>
+                          </div>
                         </div>
 
-                        {ab.type !== 'passive' && (
-                          <button
-                            type="button"
-                            onClick={() => (isAttack ? openAttackResolver(c, ab) : handleUseNonAttackAbility(c, ab))}
-                            disabled={
-                              ab.locked ||
-                              (cost.isReaction ? c.reactionUsed : c.acpRemaining < cost.acp)
-                            }
-                            className={`px-2 py-1 rounded text-[10px] font-bold uppercase tracking-wider shrink-0 disabled:opacity-40 ${
-                              isAttack ? 'rev-btn-primary' : 'rev-btn-secondary'
-                            }`}
-                          >
-                            {isAttack ? 'Roll Attack' : 'Use'}
-                          </button>
-                        )}
-                      </div>
+                        <div className="flex items-center justify-between w-full sm:flex-1 min-w-0 gap-2">
+                          <div className={`flex items-center gap-1.5 flex-1 min-w-0 ${
+                            isAbilityExpanded
+                              ? 'flex-wrap'
+                              : 'flex-nowrap overflow-x-auto [&::-webkit-scrollbar]:hidden [-ms-overflow-style:\'none\'] [scrollbar-width:\'none\'] sm:flex-wrap sm:overflow-visible'
+                          }`}>
+                            <span className={`rev-ability-pill ${getTypeStyle(ab.type)}`}>{ab.type}</span>
+                            <SpeedTagPills speedData={speedData} />
+                            {rangeLabel && <span className="rev-ability-pill bg-gray-800 text-gray-300 border-gray-600">{rangeLabel}</span>}
+                          </div>
 
-                      {ab.effect && (
-                        <div className="text-[11px] leading-snug" style={{ color: 'var(--rev-text-secondary)' }}>
-                          <KeywordText text={ab.effect} mode="effect" />
+                          <div className="flex items-center gap-1.5 shrink-0 border-l border-gray-700 pl-2">
+                            <button
+                              type="button"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                if (ab.type === 'passive') return;
+                                if (isAttack) openAttackResolver(c, ab);
+                                else handleUseNonAttackAbility(c, ab);
+                              }}
+                              disabled={!canUse || ab.type === 'passive'}
+                              className="h-8 min-w-20 px-2 rounded text-[10px] font-bold uppercase tracking-wider rev-btn-primary disabled:opacity-40"
+                              title={ab.type === 'passive'
+                                ? 'Passive abilities cannot be performed'
+                                : !canUse && encounter.activeCombatantId !== c.id && !isOffTurnCombatAbility(ab.speed)
+                                ? "Only instant and reaction abilities can be used outside this actor's turn"
+                                : undefined}
+                            >
+                              Perform
+                            </button>
+                            <span className="px-1 text-gray-500 font-bold">{isAbilityExpanded ? '▲' : '▼'}</span>
+                          </div>
+                        </div>
+                      </div>
+                      {isAbilityExpanded && (
+                        <div className="p-3.5 border-t border-gray-800 bg-black/40 text-sm text-gray-300 rounded-b-lg">
+                          <div className="flex flex-wrap justify-between gap-2 mb-3 bg-gray-900/50 p-2 rounded border border-gray-800 shadow-inner text-center">
+                            {abilityStats.map((stat, index) => (
+                              <div
+                                key={stat.label}
+                                className={`flex-1 flex flex-col items-center justify-center min-w-[75px] ${
+                                  index !== abilityStats.length - 1 ? 'border-r border-gray-700' : ''
+                                }`}
+                              >
+                                <span className="text-[10px] text-gray-500 font-bold uppercase tracking-wider mb-1">{stat.label}</span>
+                                <span className="text-sm font-bold text-gray-200">{stat.value}</span>
+                              </div>
+                            ))}
+                          </div>
+                          {ab.effect && (
+                            <div className="italic text-gray-200 border-l-2 border-gray-700 pl-3">
+                              <KeywordText text={ab.effect} mode="effect" />
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>
@@ -1453,7 +1656,7 @@ export default function CombatTracker({
                     {stagedNpcs.map((item, idx) => (
                       <div key={idx} className="rev-card px-3 py-1.5 flex items-center gap-2 text-xs">
                         <span className={`font-bold uppercase text-[10px] ${item.side === 'ally' ? 'text-sky-300' : 'text-red-400'}`}>
-                          {item.side}
+                          {item.side === 'ally' ? 'Ally' : 'Enemy'}
                         </span>
                         <span className="font-bold text-gray-100">
                           {item.count > 1 ? `${item.count}× ` : ''}{item.npc.name}
@@ -1522,18 +1725,11 @@ export default function CombatTracker({
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => setShowLogs((p) => !p)}
-                className="rev-btn-secondary px-3 py-2 text-xs font-bold"
-              >
-                {showLogs ? 'Hide Log' : `Combat Log (${encounter.logs.length})`}
-              </button>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => setAddReinforcementOpen(true)}
-                className="rev-btn-secondary px-3 py-2 text-xs font-bold"
+                className="h-10 min-w-36 px-4 inline-flex items-center justify-center rev-btn-secondary text-xs sm:text-sm font-bold whitespace-nowrap"
               >
                 + Add Combatant
               </button>
@@ -1541,7 +1737,7 @@ export default function CombatTracker({
                 type="button"
                 onClick={handleNextTurn}
                 disabled={!activeCombatant}
-                className="rev-btn-primary px-4 py-2 text-xs sm:text-sm font-bold shadow-sm disabled:opacity-40"
+                className="h-10 min-w-36 px-4 inline-flex items-center justify-center rev-btn-primary text-xs sm:text-sm font-bold shadow-sm whitespace-nowrap disabled:opacity-40"
               >
                 {activeCombatant ? 'Complete Actor Turn' : 'Select Actor'}
               </button>
@@ -1549,7 +1745,7 @@ export default function CombatTracker({
                 <button
                   type="button"
                   onClick={handleEndCombat}
-                  className="px-3 py-2 text-xs font-bold rounded border border-red-800/70 bg-red-950/50 text-red-300 hover:bg-red-900/50 transition-colors"
+                  className="h-10 min-w-36 px-4 inline-flex items-center justify-center rev-btn-danger text-xs sm:text-sm font-bold whitespace-nowrap"
                 >
                   End Combat
                 </button>
@@ -1557,12 +1753,12 @@ export default function CombatTracker({
             </div>
           </div>
 
-          {/* Allies vs Enemies Columns */}
           <div className="grid grid-cols-1 xl:grid-cols-2 gap-5 items-start">
+            {/* Allies vs Enemies */}
             <div className="space-y-3">
               <div className="flex items-center justify-between border-b rev-divider pb-1.5">
                 <h3 className="font-spectral font-bold text-lg text-sky-300">
-                  Allies ({allies.filter((c) => !c.hasActed).length}/{allies.length} unacted)
+                {partyName} ({allies.filter((c) => !c.hasActed).length}/{allies.length} unacted)
                 </h3>
               </div>
               {allies.length === 0 ? (
@@ -1590,31 +1786,77 @@ export default function CombatTracker({
             </div>
           </div>
 
-          {/* Combat Log */}
-          {showLogs && encounter.logs.length > 0 && (
-            <div className="sheet-panel p-4 space-y-2">
-              <span className="text-[10px] font-bold uppercase tracking-widest" style={{ color: 'var(--rev-text-muted)' }}>
-                Encounter Log
-              </span>
-              <div className="max-h-40 overflow-y-auto space-y-1 pr-1 custom-scrollbar text-xs">
-                {encounter.logs.map((entry) => (
-                  <div
-                    key={entry.id}
-                    className={`px-2.5 py-1 rounded bg-black/25 border border-gray-800 ${
-                      entry.tone === 'hit'
-                        ? 'text-emerald-300'
-                        : entry.tone === 'miss'
-                        ? 'text-red-300'
-                        : 'text-gray-300'
-                    }`}
-                  >
-                    <span className="font-bold text-gray-500 mr-2">[R{entry.round}]</span>
-                    {entry.text}
-                  </div>
-                ))}
+          <aside className="sheet-panel p-4 min-w-0 flex flex-col gap-3">
+              <div className="rev-segmented grid grid-cols-3 p-0.5 text-xs font-bold">
+                <button
+                  type="button"
+                  onClick={() => setActivityPanelTab('combat')}
+                  className={`flex-1 px-2.5 py-1.5 rounded transition-colors ${
+                    activityPanelTab === 'combat' ? 'rev-segmented-active' : 'hover:opacity-80'
+                  }`}
+                  style={activityPanelTab !== 'combat' ? { color: 'var(--rev-text-muted)' } : undefined}
+                >
+                  Combat Log
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActivityPanelTab('chat');
+                    onPartyChatTabChange('chat');
+                  }}
+                  className={`flex-1 px-2.5 py-1.5 rounded transition-colors ${
+                    activityPanelTab === 'chat' ? 'rev-segmented-active' : 'hover:opacity-80'
+                  }`}
+                  style={activityPanelTab !== 'chat' ? { color: 'var(--rev-text-muted)' } : undefined}
+                >
+                  Party Chat
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActivityPanelTab('party-log');
+                    onPartyChatTabChange('log');
+                  }}
+                  className={`flex-1 px-2.5 py-1.5 rounded transition-colors ${
+                    activityPanelTab === 'party-log' ? 'rev-segmented-active' : 'hover:opacity-80'
+                  }`}
+                  style={activityPanelTab !== 'party-log' ? { color: 'var(--rev-text-muted)' } : undefined}
+                >
+                  Party Log
+                </button>
               </div>
-            </div>
-          )}
+
+              <div className={`min-h-64 max-h-[calc(100vh-18rem)] overflow-y-auto space-y-1.5 pr-1 custom-scrollbar text-xs ${
+                activityPanelTab === 'combat' ? '' : 'hidden'
+              }`}>
+                  {encounter.logs.length === 0 ? (
+                    <p className="text-center italic py-8" style={{ color: 'var(--rev-text-muted)' }}>
+                      No combat events logged yet.
+                    </p>
+                  ) : (
+                    encounter.logs.map((entry) => (
+                      <div
+                        key={entry.id}
+                        className={`px-2.5 py-2 rounded bg-black/25 border border-gray-800 ${
+                          entry.tone === 'damage'
+                            ? 'text-red-300'
+                            : entry.tone === 'hit'
+                            ? 'text-emerald-300'
+                            : entry.tone === 'miss'
+                            ? 'text-red-300'
+                            : 'text-gray-300'
+                        }`}
+                      >
+                        <span className="font-bold text-gray-500 mr-2">[R{entry.round}]</span>
+                        {entry.text}
+                      </div>
+                    ))
+                  )}
+              </div>
+              <div className={`min-w-0 ${activityPanelTab === 'chat' || activityPanelTab === 'party-log' ? '' : 'hidden'}`}>
+                {partyChat}
+              </div>
+          </aside>
         </div>
       )}
 
@@ -1622,12 +1864,26 @@ export default function CombatTracker({
       {attackModal && (() => {
         const attacker = encounter.combatants.find((c) => c.id === attackModal.attackerId);
         if (!attacker) return null;
+        const canResolveAttack = attackModal.ability
+          ? canUseCombatAbility(attacker, attackModal.ability)
+          : encounter.activeCombatantId === attacker.id;
         const attackAbilities = attacker.abilities.filter((a) => a.type === 'attack');
         const weapons = attacker.equipmentList.filter(
           (e) => e.slot === 'mainHand' || e.slot === 'offHand' || (e.dmg && String(e.dmg).trim() !== '')
         );
         const potentialTargets = encounter.combatants.filter((c) => c.id !== attacker.id);
-
+        const rangedModifier = attackModal.isRanged
+          ? attackModal.distanceMod + attackModal.coverMod + attackModal.speedMod
+          : 0;
+        const modifiers = calculateCombatAttackModifiers({
+          attacker,
+          ability: attackModal.ability,
+          isRanged: attackModal.isRanged,
+          flankingExtraEnemies: attackModal.flanking,
+          rangedModifier,
+          extraAcc: attackModal.extraAcc,
+          extraDmg: attackModal.extraDmg,
+        });
         return createPortal(
           <div
             className="fixed inset-0 z-[240] rev-backdrop flex items-center justify-center p-3 sm:p-4"
@@ -1667,7 +1923,7 @@ export default function CombatTracker({
                       value={attackModal.ability?.id || 'none'}
                       onChange={(e) => {
                         const chosen = attackAbilities.find((a) => a.id === e.target.value) || null;
-                        setAttackModal((prev) => (prev ? { ...prev, ability: chosen, resolution: null } : prev));
+                        setAttackModal((prev) => (prev ? { ...prev, ability: chosen } : prev));
                       }}
                       className="rev-input px-2.5 py-2 text-xs font-bold"
                     >
@@ -1684,7 +1940,7 @@ export default function CombatTracker({
                     Weapon ({attacker.mainHandMode} Mode)
                     <select
                       value={attackModal.weaponId}
-                      onChange={(e) => setAttackModal((prev) => (prev ? { ...prev, weaponId: e.target.value, resolution: null } : prev))}
+                      onChange={(e) => setAttackModal((prev) => (prev ? { ...prev, weaponId: e.target.value } : prev))}
                       className="rev-input px-2.5 py-2 text-xs font-bold"
                     >
                       <option value="unarmed">Unarmed / Ability Only (0 DMG)</option>
@@ -1695,6 +1951,41 @@ export default function CombatTracker({
                       ))}
                     </select>
                   </label>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3" aria-live="polite">
+                  <div
+                    className="rounded-lg border-2 p-3.5 space-y-1"
+                    style={{ borderColor: 'var(--rev-accent-border)', backgroundColor: 'var(--rev-accent-soft)' }}
+                  >
+                    <Tooltip
+                      text={`Base ACC (${formatSignedModifier(modifiers.baseAcc)}) + Ability ACC (${formatSignedModifier(modifiers.abilityAccMod)}) + Flanking ACC (${formatSignedModifier(modifiers.flankAcc)}) + Ranged ACC (${formatSignedModifier(modifiers.rangedAcc)}) + Bonus ACC (${formatSignedModifier(modifiers.extraAcc)}) - Status Penalty (${modifiers.statusPenalty}) - Armour Penalty (${modifiers.armourPenalty})`}
+                      inline
+                      noBorder
+                    >
+                      <div className="text-[11px] font-bold uppercase tracking-widest cursor-help" style={{ color: 'var(--rev-accent-text)' }}>
+                        Total ACC Modifier
+                      </div>
+                    </Tooltip>
+                    <div className="text-4xl leading-none font-sans font-bold tabular-nums" style={{ color: 'var(--rev-accent-text)' }}>
+                      {formatSignedModifier(modifiers.totalAccMod)}
+                    </div>
+                  </div>
+
+                  <div className="rev-keep-color rounded-lg border-2 border-red-600/80 bg-red-950/60 p-3.5 space-y-1">
+                    <Tooltip
+                      text={`Ability DMG (${formatSignedModifier(modifiers.abilityDmgMod)}) + Bonus DMG (${formatSignedModifier(modifiers.extraDmg)}) - Feeble Penalty (${modifiers.feeblePenalty})`}
+                      inline
+                      noBorder
+                    >
+                      <span className="text-[11px] font-bold uppercase tracking-widest text-red-200 cursor-help">
+                        Total DMG Modifier
+                      </span>
+                    </Tooltip>
+                    <div className="text-4xl leading-none font-sans font-bold tabular-nums text-red-100">
+                      {formatSignedModifier(modifiers.totalDmgMod)}
+                    </div>
+                  </div>
                 </div>
 
                 {/* Flanking, Ranged & Custom Modifiers */}
@@ -1708,7 +1999,7 @@ export default function CombatTracker({
                         <button
                           key={val}
                           type="button"
-                          onClick={() => setAttackModal((p) => (p ? { ...p, flanking: val, resolution: null } : p))}
+                          onClick={() => setAttackModal((p) => (p ? { ...p, flanking: val } : p))}
                           className={`px-2 py-0.5 rounded text-xs font-bold tabular-nums ${
                             attackModal.flanking === val ? 'rev-btn-primary' : 'rev-btn-secondary'
                           }`}
@@ -1722,7 +2013,7 @@ export default function CombatTracker({
                       <input
                         type="checkbox"
                         checked={attackModal.isRanged}
-                        onChange={(e) => setAttackModal((p) => (p ? { ...p, isRanged: e.target.checked, resolution: null } : p))}
+                        onChange={(e) => setAttackModal((p) => (p ? { ...p, isRanged: e.target.checked } : p))}
                         style={{ accentColor: 'var(--rev-accent)' }}
                       />
                       <span>Ranged Attack</span>
@@ -1730,10 +2021,10 @@ export default function CombatTracker({
                   </div>
 
                   {attackModal.isRanged && (
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1 border-t rev-divider-subtle">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t rev-divider-subtle animate-in fade-in slide-in-from-top-2 duration-200">
                       <select
                         value={attackModal.distanceMod}
-                        onChange={(e) => setAttackModal((p) => (p ? { ...p, distanceMod: Number(e.target.value), resolution: null } : p))}
+                        onChange={(e) => setAttackModal((p) => (p ? { ...p, distanceMod: Number(e.target.value) } : p))}
                         className="rev-input px-2 py-1.5 text-xs"
                       >
                         <option value={0}>Effective Range (+0)</option>
@@ -1742,7 +2033,7 @@ export default function CombatTracker({
                       </select>
                       <select
                         value={attackModal.coverMod}
-                        onChange={(e) => setAttackModal((p) => (p ? { ...p, coverMod: Number(e.target.value), resolution: null } : p))}
+                        onChange={(e) => setAttackModal((p) => (p ? { ...p, coverMod: Number(e.target.value) } : p))}
                         className="rev-input px-2 py-1.5 text-xs"
                       >
                         <option value={0}>No Cover (+0)</option>
@@ -1752,7 +2043,7 @@ export default function CombatTracker({
                       </select>
                       <select
                         value={attackModal.speedMod}
-                        onChange={(e) => setAttackModal((p) => (p ? { ...p, speedMod: Number(e.target.value), resolution: null } : p))}
+                        onChange={(e) => setAttackModal((p) => (p ? { ...p, speedMod: Number(e.target.value) } : p))}
                         className="rev-input px-2 py-1.5 text-xs"
                       >
                         <option value={0}>Stationary (+0)</option>
@@ -1768,7 +2059,7 @@ export default function CombatTracker({
                       <input
                         type="number"
                         value={attackModal.extraAcc}
-                        onChange={(e) => setAttackModal((p) => (p ? { ...p, extraAcc: Number(e.target.value) || 0, resolution: null } : p))}
+                        onChange={(e) => setAttackModal((p) => (p ? { ...p, extraAcc: Number(e.target.value) || 0 } : p))}
                         className="w-16 rev-input px-2 py-1 text-center tabular-nums"
                       />
                     </label>
@@ -1777,7 +2068,7 @@ export default function CombatTracker({
                       <input
                         type="number"
                         value={attackModal.extraDmg}
-                        onChange={(e) => setAttackModal((p) => (p ? { ...p, extraDmg: Number(e.target.value) || 0, resolution: null } : p))}
+                        onChange={(e) => setAttackModal((p) => (p ? { ...p, extraDmg: Number(e.target.value) || 0 } : p))}
                         className="w-16 rev-input px-2 py-1 text-center tabular-nums"
                       />
                     </label>
@@ -1804,7 +2095,6 @@ export default function CombatTracker({
                               return {
                                 ...prev,
                                 targetIds: exists ? prev.targetIds.filter((id) => id !== t.id) : [...prev.targetIds, t.id],
-                                resolution: null,
                               };
                             })
                           }
@@ -1820,7 +2110,7 @@ export default function CombatTracker({
                               {t.name}
                             </div>
                             <div className="text-[10px] tabular-nums" style={{ color: 'var(--rev-text-muted)' }}>
-                              EVA {effEva} · AP {t.ap} · VG {t.vigor}/{t.vigorMax}{t.tmv > 0 ? ` (+${t.tmv} TMV)` : ''}
+                              EVA {effEva} · AP {t.ap} · VG {t.vigor}/{t.vigorMax}{t.tmv > 0 ? ` (+${t.tmv} TVG)` : ''}
                             </div>
                           </div>
                           <span className={`text-[10px] font-bold uppercase ${t.side === 'ally' ? 'text-sky-300' : 'text-red-400'}`}>
@@ -1832,83 +2122,17 @@ export default function CombatTracker({
                   </div>
                 </div>
 
-                {/* Roll Result Breakdown */}
-                {attackModal.resolution && (
-                  <div className="rev-inset p-4 space-y-3 border-l-2" style={{ borderLeftColor: 'var(--rev-accent)' }}>
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <span className="text-xs font-bold uppercase tracking-wider" style={{ color: 'var(--rev-text-muted)' }}>
-                          Combat Roll:
-                        </span>
-                        <span className="font-bold text-sm tabular-nums text-white">
-                          [{attackModal.resolution.dice.join(', ')}] ({attackModal.resolution.diceSum})
-                          {' '}+ Rank {attackModal.resolution.classRank}
-                          {attackModal.resolution.baseAcc !== 0 ? ` + ACC ${attackModal.resolution.baseAcc}` : ''}
-                          {attackModal.resolution.abilityAccMod !== 0 ? ` + Abil ${attackModal.resolution.abilityAccMod}` : ''}
-                          {attackModal.resolution.flankAcc > 0 ? ` + Flank ${attackModal.resolution.flankAcc}` : ''}
-                          {attackModal.resolution.rangedAcc !== 0 ? ` + Ranged ${attackModal.resolution.rangedAcc}` : ''}
-                          {attackModal.resolution.statusPenalty > 0 ? ` - Status ${attackModal.resolution.statusPenalty}` : ''}
-                          {attackModal.resolution.armourPenalty > 0 ? ` - ArmourPen ${attackModal.resolution.armourPenalty}` : ''}
-                          {attackModal.resolution.extraAcc !== 0 ? ` + Mod ${attackModal.resolution.extraAcc}` : ''}
-                        </span>
-                      </div>
-                      <span className="text-xl font-spectral font-bold text-white tabular-nums">
-                        Total {attackModal.resolution.totalRoll}
-                      </span>
-                    </div>
-
-                    <div className="space-y-2">
-                      {attackModal.resolution.outcomes.map((o) => (
-                        <div
-                          key={o.targetId}
-                          className={`p-2.5 rounded border text-xs flex flex-col gap-1 ${
-                            o.hit ? 'bg-emerald-950/40 border-emerald-700/70' : 'bg-red-950/35 border-red-800/60'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between font-bold">
-                            <span className="text-white">{o.targetName} (EVA {o.effectiveEva})</span>
-                            <span className={o.hit ? 'text-emerald-300' : 'text-red-400'}>
-                              {o.hit ? 'HIT!' : 'MISS'}
-                            </span>
-                          </div>
-                          {o.hit && (
-                            <div className="text-[11px] text-gray-200 tabular-nums">
-                              Raw DMG: {o.weaponDmg} Wpn {o.abilityDmgMod !== 0 ? `${o.abilityDmgMod >= 0 ? '+' : ''}${o.abilityDmgMod} Abil ` : ''}
-                              +{o.overflow} Overflow
-                              {o.bonusDmg !== 0 ? ` +${o.bonusDmg} Bonus` : ''}
-                              {o.feeblePenalty > 0 ? ` -${o.feeblePenalty} Feeble` : ''}
-                              {' '}= <strong>{o.rawDmg}</strong>
-                              {o.totalPierce > 0 ? ` · Pierce ${o.totalPierce} (Eff. AP ${o.effectiveAp})` : ` · Armour AP ${o.effectiveAp}`}
-                              {' '}→ <strong className="text-red-300">{o.vigorLost} VG lost</strong>
-                              {o.tmvAbsorbed > 0 ? `, ${o.tmvAbsorbed} TMV absorbed` : ''}
-                              {o.apBroken > 0 ? `, -${o.apBroken} AP broken` : ''}
-                            </div>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
               </div>
 
               <div className="flex gap-3 p-4 border-t rev-divider shrink-0">
                 <button
                   type="button"
                   onClick={runAttackRoll}
-                  disabled={attackModal.targetIds.length === 0}
+                  disabled={attackModal.targetIds.length === 0 || !canResolveAttack}
                   className="flex-1 py-2.5 font-bold text-sm rev-btn-secondary disabled:opacity-40"
                 >
-                  {attackModal.resolution ? 'Re-Roll 3d6' : 'Roll 3d6 Attack'}
+                  Roll 3d6 Attack
                 </button>
-                {attackModal.resolution && (
-                  <button
-                    type="button"
-                    onClick={applyAttackResolution}
-                    className="flex-1 py-2.5 font-bold text-sm rev-btn-primary shadow-sm"
-                  >
-                    Apply Damage &amp; Spend Action
-                  </button>
-                )}
               </div>
             </div>
           </div>,
@@ -1926,6 +2150,13 @@ export default function CombatTracker({
           currentDp={combatRollOverlay.currentDp}
           namedConvictions={combatRollOverlay.namedConvictions}
           readOnly={false}
+          combatResult={attackModal && combatRollOverlay.session.category === 'combat'
+            ? (() => {
+                const resolution = resolveAttackSession(combatRollOverlay.session, attackModal);
+                return resolution ? <CombatRollOutcomeSummary resolution={resolution} /> : null;
+              })()
+            : undefined}
+          acceptLabel={attackModal ? 'Apply Damage & Spend Action' : undefined}
           onExertDie={(dieId) => {
             setCombatRollOverlay((prev) => prev ? {
               ...prev,
@@ -1942,32 +2173,8 @@ export default function CombatTracker({
           }}
           onAccept={(session) => {
             if (attackModal) {
-              const attacker = encounter.combatants.find((c) => c.id === attackModal.attackerId);
-              if (attacker) {
-                const weapon = attacker.equipmentList.find((e) => e.id === attackModal.weaponId) || null;
-                const targets = encounter.combatants.filter((c) => attackModal.targetIds.includes(c.id));
-                const manualDice: [number, number, number] = [
-                  session.dice[0]?.value || 1,
-                  session.dice[1]?.value || 1,
-                  session.dice[2]?.value || 1,
-                ];
-                const rangedModifier = attackModal.isRanged
-                  ? attackModal.distanceMod + attackModal.coverMod + attackModal.speedMod
-                  : 0;
-                const resolution = resolveCombatAttack({
-                  attacker,
-                  ability: attackModal.ability,
-                  weapon,
-                  targets,
-                  isRanged: attackModal.isRanged,
-                  flankingExtraEnemies: attackModal.flanking,
-                  rangedModifier,
-                  extraAcc: attackModal.extraAcc,
-                  extraDmg: attackModal.extraDmg,
-                  manualDice,
-                });
-                setAttackModal((prev) => prev ? { ...prev, resolution } : prev);
-              }
+              const resolution = resolveAttackSession(session, attackModal);
+              if (resolution) void applyAttackResolution(resolution);
             }
             setCombatRollOverlay(null);
           }}

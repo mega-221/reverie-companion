@@ -78,7 +78,7 @@ export function ConfirmDialog({
               onClick={onConfirm}
               autoFocus
               className={`flex-1 py-2.5 px-4 font-bold text-sm shadow-sm whitespace-nowrap ${
-                tone === 'danger' ? 'rev-btn-primary' : 'rev-btn-secondary'
+                tone === 'danger' ? 'rev-btn-danger' : 'rev-btn-secondary'
               }`}
             >
               {confirmLabel}

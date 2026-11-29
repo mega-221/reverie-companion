@@ -25,6 +25,9 @@ export function createBlankNpc(): CustomNpc {
       eva: 10,
       acc: 0,
       mov: 4,
+      acpMax: 3,
+      reactionMax: 1,
+      moveActionsMax: 1,
       resists: '',
       armourName: '',
     },
@@ -62,6 +65,9 @@ export function normalizeNpc(raw: Partial<CustomNpc>): CustomNpc {
       eva: Number.isFinite(Number(raw.stats?.eva)) ? Number(raw.stats?.eva) : 10,
       acc: Number.isFinite(Number(raw.stats?.acc)) ? Number(raw.stats?.acc) : 0,
       mov: Math.max(0, Number(raw.stats?.mov ?? 4) || 0),
+      acpMax: normalizeResourceCount(raw.stats?.acpMax, blank.stats.acpMax),
+      reactionMax: normalizeResourceCount(raw.stats?.reactionMax, blank.stats.reactionMax),
+      moveActionsMax: normalizeResourceCount(raw.stats?.moveActionsMax, blank.stats.moveActionsMax),
       resists: typeof raw.stats?.resists === 'string' ? raw.stats.resists : '',
       armourName: typeof raw.stats?.armourName === 'string' ? raw.stats.armourName : '',
     },
@@ -79,6 +85,11 @@ export function normalizeNpc(raw: Partial<CustomNpc>): CustomNpc {
     createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : blank.createdAt,
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : blank.updatedAt,
   };
+}
+
+function normalizeResourceCount(value: unknown, fallback: number): number {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? Math.max(0, Math.min(12, Math.trunc(parsed))) : fallback;
 }
 
 export function loadNpcs(userId: string): CustomNpc[] {

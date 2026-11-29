@@ -22,7 +22,7 @@ export function defaultCharacterData(): CharacterData {
       extra: [],
     },
     bonus: { vm: 0, sl: 0, dp: 0, eva: 0 },
-    trackers: { vigor: 5, strain: 0, dp: 2, ap: 0, acc: 0, injuries: [] },
+    trackers: { vigor: 5, tvg: 0, strain: 0, dp: 2, ap: 0, acc: 0, injuries: [] },
     // ... existing defaults
     journal: [],
     relationships: [],

@@ -74,6 +74,7 @@ export type PartyVitalsSyncPayload = {
   character_id: string;
   name?: string;
   vigor: number;
+  tvg?: number;
   vigorMax: number;
   strain: number;
   strainMax: number;
@@ -153,7 +154,7 @@ export type CharacterData = {
   };
   bonus: { vm: number; sl: number; dp: number; eva: number; ap?: number };
   trackers: {
-    vigor: number; strain: number; dp: number; ap: number; acc: number;
+    vigor: number; tvg: number; strain: number; dp: number; ap: number; acc: number;
     apInitialized?: boolean;
     injuries: { 
       name: string; 
@@ -245,6 +246,9 @@ export type CustomNpc = {
     eva: number;
     acc: number;
     mov: number;
+    acpMax: number;
+    reactionMax: number;
+    moveActionsMax: number;
     resists: string;
     armourName: string;
   };
@@ -298,7 +302,7 @@ export type CombatEquipmentItem = {
 export type CombatAbility = {
   id: string;
   name: string;
-  sourceKind: 'basic' | 'class' | 'discipline' | 'npc';
+  sourceKind: 'basic' | 'class' | 'discipline' | 'equipment' | 'npc';
   type: 'attack' | 'defensive' | 'utility' | 'passive';
   speed?: string;
   upkeep?: string;
@@ -339,9 +343,12 @@ export type Combatant = {
   armourPenalty: number;
   resists?: string;
   hasActed: boolean;
-  moveUsed: boolean;
+  moveActionsMax: number;
+  moveActionsRemaining: number;
+  acpMax: number;
   acpRemaining: number;
-  reactionUsed: boolean;
+  reactionMax: number;
+  reactionsRemaining: number;
   statuses: CombatStatusInstance[];
   mainHandMode: '1H' | '2H';
   equipmentList: CombatEquipmentItem[];
@@ -352,7 +359,7 @@ export type CombatLogEntry = {
   id: string;
   round: number;
   text: string;
-  tone?: 'neutral' | 'hit' | 'miss' | 'info';
+  tone?: 'neutral' | 'hit' | 'miss' | 'info' | 'damage';
   createdAt: string;
 };
 

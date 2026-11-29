@@ -2,14 +2,14 @@ import { supabase } from '../supabase';
 import { defaultCharacterData } from '../defaults';
 import type { AllowedEditor, Character, CharacterData, CompendiumEntry, InventoryItem } from '../types';
 import { calculateTierFromLevel, getSpendableXp } from '../components/sheet/progression/progressionData';
-import { apMax } from '../calc';
+import { apMax, vigorMax } from '../calc';
 
 /**
  * Normalizes a partial/older CharacterData blob safely with full default structures.
  */
 export function safeCharacterData(raw?: Partial<CharacterData>): CharacterData {
   const base = defaultCharacterData();
-  return {
+  const safeData: CharacterData = {
     ...base,
     ...raw,
     identity: {
@@ -55,6 +55,16 @@ export function safeCharacterData(raw?: Partial<CharacterData>): CharacterData {
     relationships: Array.isArray(raw?.relationships) ? raw.relationships : [],
     allowedEditors: Array.isArray(raw?.allowedEditors) ? raw.allowedEditors : [],
   };
+
+  if (typeof raw?.trackers?.tvg !== 'number' || !Number.isFinite(raw.trackers.tvg)) {
+    const maxVigor = vigorMax(safeData);
+    safeData.trackers.tvg = Math.max(0, safeData.trackers.vigor - maxVigor);
+    safeData.trackers.vigor = Math.min(maxVigor, safeData.trackers.vigor);
+  } else {
+    safeData.trackers.tvg = Math.max(0, raw.trackers.tvg);
+  }
+
+  return safeData;
 }
 
 type LegacyInjury = {

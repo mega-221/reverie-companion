@@ -4,14 +4,37 @@ vi.mock('../supabase', () => ({ supabase: {} }));
 
 let normalizeCharacter: typeof import('./characterSync')['normalizeCharacter'];
 let isTextInputPatch: typeof import('./characterSync')['isTextInputPatch'];
+let safeCharacterData: typeof import('./characterSync')['safeCharacterData'];
 let defaultCharacterData: typeof import('../defaults')['defaultCharacterData'];
 
 beforeAll(async () => {
-  ({ normalizeCharacter, isTextInputPatch } = await import('./characterSync'));
+  ({ normalizeCharacter, isTextInputPatch, safeCharacterData } = await import('./characterSync'));
   ({ defaultCharacterData } = await import('../defaults'));
 });
 
 describe('character synchronization helpers', () => {
+  it('migrates legacy Vigor overflow into separate Temporary Vigor', () => {
+    const data = defaultCharacterData();
+    data.trackers.vigor = 7;
+    delete (data.trackers as Partial<typeof data.trackers>).tvg;
+
+    const normalized = safeCharacterData(data);
+
+    expect(normalized.trackers.vigor).toBe(5);
+    expect(normalized.trackers.tvg).toBe(2);
+  });
+
+  it('preserves Vigor below its limit when Temporary Vigor is present', () => {
+    const data = defaultCharacterData();
+    data.trackers.vigor = 3;
+    data.trackers.tvg = 2;
+
+    const normalized = safeCharacterData(data);
+
+    expect(normalized.trackers.vigor).toBe(3);
+    expect(normalized.trackers.tvg).toBe(2);
+  });
+
   it('normalizes legacy notes into a journal entry', () => {
     const data = defaultCharacterData();
     data.notes = 'Remember the gate.';

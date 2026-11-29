@@ -40,7 +40,7 @@ export const KEYWORD_GLOSSARY: Record<KeywordKey, GlossaryEntry> = {
       'Loses X Vigor (VG) at the start of its turn. Reduced by 2 upon performing a defensive action. Upon reaching 0 VG, Soulburn is cleansed and Burn 1 is applied.',
   },
   tmv: {
-    title: 'Temporary Vigor (TMV)',
+    title: 'Temporary Vigor (TVG)',
     description:
       'Additional Vigor unaffected by armour that is depleted before the main Vigor pool.',
   },
@@ -164,7 +164,7 @@ export const ABBREV_GLOSSARY: Record<string, GlossaryEntry> = {
       'Spend 1 DP to add +Conviction Rank to a roll (once per combat encounter) or power special effects.',
   },
   THP: {
-    title: 'THP / TMV — Temporary Vigor',
+    title: 'THP / TVG — Temporary Vigor',
     description:
       'Temporary Vigor buffer unaffected by armour that absorbs damage before your main Vigor pool.',
   },

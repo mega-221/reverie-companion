@@ -192,7 +192,7 @@ export default function PartyDashboard({
                     </button>
                     <button
                       onClick={() => handleRespondInvite(inv.id, 'declined')}
-                      className="flex-1 sm:flex-initial px-3 py-2 sm:py-1.5 bg-red-950/80 hover:bg-red-900 border border-red-800 text-red-200 text-xs font-bold rounded-lg transition-colors"
+                      className="rev-btn-danger flex-1 sm:flex-initial px-3 py-2 sm:py-1.5 text-xs font-bold"
                     >
                       Decline
                     </button>
