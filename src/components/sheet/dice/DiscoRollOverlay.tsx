@@ -67,7 +67,7 @@ function renderDieFaceContent(
   if (size === 'coinflip') {
     const isHeads = value >= 2;
     return (
-      <span className={`font-bold text-xs uppercase tracking-[0.2em] ${textToneClass}`}>
+      <span className={`font-sans font-extrabold text-[10px] sm:text-xs uppercase tracking-[0.14em] transition-colors duration-300 ${textToneClass}`}>
         {isHeads ? 'HEADS' : 'TAILS'}
       </span>
     );
@@ -77,11 +77,11 @@ function renderDieFaceContent(
     const v = Math.max(1, Math.min(6, value));
     const active = new Set(D6_PIP_POSITIONS[v] || [4]);
     return (
-      <div className="w-9 h-9 sm:w-10 sm:h-10 grid grid-cols-3 grid-rows-3 place-items-center">
+      <div className="w-8 h-8 sm:w-10 sm:h-10 grid grid-cols-3 grid-rows-3 place-items-center">
         {Array.from({ length: 9 }).map((_, i) => (
           <span
             key={i}
-            className={`w-[7px] h-[7px] sm:w-2 sm:h-2 rounded-full transition-colors duration-300 ${
+            className={`w-1.5 h-1.5 sm:w-2 sm:h-2 rounded-full transition-colors duration-300 ${
               active.has(i) ? pipToneClass : 'bg-transparent'
             }`}
           />
@@ -91,7 +91,7 @@ function renderDieFaceContent(
   }
 
   return (
-    <span className={`font-sans font-bold text-xl sm:text-2xl tabular-nums transition-colors duration-300 ${textToneClass}`}>
+    <span className={`font-sans font-bold text-base sm:text-xl tabular-nums translate-y-[2px] sm:translate-y-[3px] transition-colors duration-300 ${textToneClass}`}>
       {value}
     </span>
   );
@@ -123,9 +123,8 @@ export default function DiscoRollOverlay({
   const [pickDieForExert, setPickDieForExert] = useState(false);
   const [destinyMenuOpen, setDestinyMenuOpen] = useState(false);
 
-  // Radiant Success selectable options (applied upon closing)
-  const [radiantVigorSelected, setRadiantVigorSelected] = useState(false);
-  const [radiantStrainSelected, setRadiantStrainSelected] = useState(false);
+  // Radiant Success selectable option (single mutual-exclusion choice applied upon closing)
+  const [radiantChoice, setRadiantChoice] = useState<'none' | 'vigor' | 'strain'>('none');
 
   // Fade in backdrop blur and elements on mount
   useEffect(() => {
@@ -147,6 +146,7 @@ export default function DiscoRollOverlay({
   const rollingKey = `${session.id}:${session.rollSerial}:${session.rollingDieIds.join(',')}`;
 
   useEffect(() => {
+    setRadiantChoice('none');
     const rollingIds = session.rollingDieIds;
     if (rollingIds.length === 0) {
       setSettledDieIds(new Set(session.dice.map((d) => d.id)));
@@ -235,7 +235,7 @@ export default function DiscoRollOverlay({
     setIsClosing(true);
     setIsVisible(false);
     closeTimerRef.current = window.setTimeout(() => {
-      onAccept(session, radiantVigorSelected, radiantStrainSelected);
+      onAccept(session, radiantChoice === 'vigor', radiantChoice === 'strain');
     }, 300);
   };
 
@@ -269,25 +269,25 @@ export default function DiscoRollOverlay({
 
   return createPortal(
     <div
-      className={`fixed inset-0 z-[420] flex items-center justify-center p-4 sm:p-6 transition-[backdrop-filter,opacity] duration-300 ease-out ${
+      className={`fixed inset-0 z-[420] flex items-center justify-center p-2.5 sm:p-6 transition-[backdrop-filter,opacity] duration-300 ease-out ${
         isVisible && !isClosing
           ? 'rev-roll-blur opacity-100'
-          : 'backdrop-blur-none opacity-0 pointer-events-none'
+          : 'rev-roll-blur-none opacity-0 pointer-events-none'
       }`}
       role="dialog"
       aria-modal="true"
       aria-label={`Skill Check: ${session.title}`}
     >
       <div
-        className={`relative w-full max-w-lg max-h-[90vh] flex flex-col text-white overflow-y-auto no-scrollbar p-6 transition-all duration-300 ease-out ${
+        className={`relative w-full max-w-lg max-h-[96dvh] sm:max-h-[90vh] flex flex-col text-white overflow-y-auto no-scrollbar p-3 sm:p-6 transition-all duration-300 ease-out ${
           isVisible && !isClosing ? 'opacity-100 translate-y-0 scale-100' : 'opacity-0 translate-y-2 scale-[0.98]'
         }`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex items-start justify-between gap-4 border-b border-white/20 pb-4 mb-5">
-          <div className="space-y-1 min-w-0">
-            <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-neutral-300">
+        <div className="flex items-start justify-between gap-3 sm:gap-4 border-b border-white/20 pb-2.5 mb-2.5 sm:pb-4 sm:mb-5">
+          <div className="space-y-0.5 sm:space-y-1 min-w-0">
+            <div className="flex items-center gap-2 text-[11px] sm:text-xs font-bold uppercase tracking-wider text-neutral-300">
               <span>{charName}</span>
               {session.advantageMode !== 'normal' && (
                 <span className="px-1.5 py-0.5 rounded border border-white/30 text-[10px]">
@@ -295,17 +295,17 @@ export default function DiscoRollOverlay({
                 </span>
               )}
             </div>
-            <h2 className="font-spectral font-bold text-2xl sm:text-3xl text-white tracking-wide">
+            <h2 className="font-spectral font-bold text-xl sm:text-3xl leading-tight text-white tracking-wide">
               {session.title}
             </h2>
           </div>
 
           {session.targetValue !== undefined && (
-            <div className="px-3.5 py-1.5 rounded-lg border border-white/30 bg-black/40 text-center shrink-0">
-              <span className="text-[10px] uppercase tracking-widest text-neutral-400 font-bold block">
+            <div className="px-2.5 py-1 sm:px-3.5 sm:py-1.5 rounded-lg border border-white/30 bg-black/40 text-center shrink-0">
+              <span className="text-[9px] sm:text-[10px] uppercase tracking-widest text-neutral-400 font-bold block">
                 {session.targetLabel || 'CL'}
               </span>
-              <span className="font-sans text-xl font-bold text-white tabular-nums">
+              <span className="font-sans text-lg sm:text-xl leading-tight font-bold text-white tabular-nums">
                 {session.category === 'death_save' ? `${session.targetValue}+` : session.targetValue}
               </span>
             </div>
@@ -315,12 +315,12 @@ export default function DiscoRollOverlay({
         {/* Dice Stage */}
         <div
           onClick={handleSkipAnimation}
-          className={`flex flex-col items-center justify-center py-4 ${
+          className={`flex flex-col items-center justify-center py-1.5 sm:py-4 ${
             !allSettled ? 'cursor-pointer' : ''
           }`}
           title={!allSettled ? 'Click to settle dice immediately' : undefined}
         >
-          <div className="flex flex-wrap items-center justify-center gap-4">
+          <div className="flex flex-wrap items-center justify-center gap-3 sm:gap-4">
             {session.dice.map((die) => {
               const isSettled = settledDieIds.has(die.id);
               const track = faceTrack[die.id];
@@ -328,6 +328,7 @@ export default function DiscoRollOverlay({
               const prevVal = track?.prev ?? die.value;
               const step = track?.step ?? 0;
               const isCoin = die.size === 'coinflip';
+              const isD20 = die.size === 'd20';
               const clickableForExert = pickDieForExert && isSettled && !isClosing;
 
               const isRadiantOutcome = allSettled && outcome.outcomeTone === 'radiant';
@@ -356,9 +357,9 @@ export default function DiscoRollOverlay({
                 textToneClass = 'rev-keep-color text-red-500';
               }
 
-              const boxDimensionClass = isCoin
-                ? 'w-24 h-12 rounded-full'
-                : 'w-14 h-14 sm:w-16 sm:h-16 rounded-lg';
+              const dieStageClass = isD20
+                ? 'w-16 h-16 sm:w-20 sm:h-20'
+                : `w-12 h-12 sm:w-16 sm:h-16 rounded-lg border-2 bg-transparent ${boxBorderClass}`;
 
               return (
                 <button
@@ -375,39 +376,106 @@ export default function DiscoRollOverlay({
                     clickableForExert ? 'cursor-pointer scale-110' : 'cursor-default'
                   }`}
                 >
-                  <div
-                    className={`relative overflow-hidden bg-transparent border-2 flex items-center justify-center select-none transition-[border-color,transform,opacity] duration-300 ${boxDimensionClass} ${boxBorderClass} ${
-                      !isSettled ? 'opacity-90 scale-[0.98]' : 'opacity-100 scale-100'
-                    }`}
-                  >
+                  {isCoin ? (
+                    <div className="relative w-16 h-16 sm:w-20 sm:h-20 select-none">
+                      <div
+                        key={!isSettled ? `coin-roll-${step}` : `coin-settled-${session.rollSerial}-${die.id}`}
+                        className={`relative w-full h-full rounded-full border-2 bg-white/[0.05] shadow-[inset_0_0_12px_rgba(255,255,255,0.1)] flex items-center justify-center transition-colors duration-300 ${boxBorderClass} ${
+                          !isSettled ? 'coin-flip-step opacity-95' : 'coin-flip-settle opacity-100'
+                        }`}
+                      >
+                        <span
+                          aria-hidden="true"
+                          className={`pointer-events-none absolute inset-1.5 rounded-full border border-dashed opacity-60 transition-colors duration-300 ${boxBorderClass}`}
+                        />
+                        {renderDieFaceContent(
+                          die.size,
+                          !isSettled ? currVal : die.value,
+                          pipToneClass,
+                          textToneClass
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <div
+                      className={`relative overflow-hidden flex items-center justify-center select-none transition-[border-color,opacity] duration-300 ${dieStageClass} ${
+                        !isSettled ? 'opacity-95' : 'opacity-100'
+                      }`}
+                    >
+                      {/* Icosahedral d20 vector silhouette & facets */}
+                      {isD20 && (
+                        <svg
+                          viewBox="0 0 100 100"
+                          shapeRendering="geometricPrecision"
+                          aria-hidden="true"
+                          className={`pointer-events-none absolute inset-0 w-full h-full transition-colors duration-300 ${textToneClass}`}
+                        >
+                          <polygon
+                            points="50,4 90,27 90,73 50,96 10,73 10,27"
+                            fill="rgba(0,0,0,0.45)"
+                            stroke="currentColor"
+                            strokeWidth="4"
+                            strokeLinejoin="round"
+                          />
+                          <polygon
+                            points="50,22 75,65 25,65"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="2.8"
+                            strokeLinejoin="round"
+                            opacity="0.82"
+                          />
+                          <g stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" opacity="0.7">
+                            <line x1="50" y1="22" x2="50" y2="4" />
+                            <line x1="50" y1="22" x2="10" y2="27" />
+                            <line x1="50" y1="22" x2="90" y2="27" />
+                            <line x1="25" y1="65" x2="10" y2="27" />
+                            <line x1="25" y1="65" x2="10" y2="73" />
+                            <line x1="25" y1="65" x2="50" y2="96" />
+                            <line x1="75" y1="65" x2="90" y2="27" />
+                            <line x1="75" y1="65" x2="90" y2="73" />
+                            <line x1="75" y1="65" x2="50" y2="96" />
+                          </g>
+                        </svg>
+                      )}
 
-                    {/* Slot-machine downward rotating face reel */}
-                    {!isSettled ? (
+                      {/* Slot-machine downward rotating face reel */}
                       <div
-                        key={`roll-${step}`}
-                        className="absolute inset-x-0 top-0 h-[200%] flex flex-col dice-slot-step"
+                        className="relative w-full h-full overflow-hidden"
+                        style={
+                          isD20
+                            ? { clipPath: 'polygon(50% 6%, 88% 28%, 88% 72%, 50% 94%, 12% 72%, 12% 28%)' }
+                            : undefined
+                        }
                       >
-                        <div className="h-1/2 w-full flex items-center justify-center">
-                          {renderDieFaceContent(die.size, currVal, pipToneClass, textToneClass)}
-                        </div>
-                        <div className="h-1/2 w-full flex items-center justify-center">
-                          {renderDieFaceContent(die.size, prevVal, pipToneClass, textToneClass)}
-                        </div>
+                        {!isSettled ? (
+                          <div
+                            key={`roll-${step}`}
+                            className="absolute inset-x-0 top-0 h-[200%] flex flex-col dice-slot-step"
+                          >
+                            <div className="h-1/2 w-full flex items-center justify-center">
+                              {renderDieFaceContent(die.size, currVal, pipToneClass, textToneClass)}
+                            </div>
+                            <div className="h-1/2 w-full flex items-center justify-center">
+                              {renderDieFaceContent(die.size, prevVal, pipToneClass, textToneClass)}
+                            </div>
+                          </div>
+                        ) : (
+                          <div
+                            key={`settled-${session.rollSerial}-${die.id}`}
+                            className="absolute inset-x-0 top-0 h-[200%] flex flex-col dice-slot-settle"
+                          >
+                            <div className="h-1/2 w-full flex items-center justify-center">
+                              {renderDieFaceContent(die.size, die.value, pipToneClass, textToneClass)}
+                            </div>
+                            <div className="h-1/2 w-full flex items-center justify-center">
+                              {renderDieFaceContent(die.size, currVal, pipToneClass, textToneClass)}
+                            </div>
+                          </div>
+                        )}
                       </div>
-                    ) : (
-                      <div
-                        key={`settled-${session.rollSerial}-${die.id}`}
-                        className="absolute inset-x-0 top-0 h-[200%] flex flex-col dice-slot-settle"
-                      >
-                        <div className="h-1/2 w-full flex items-center justify-center">
-                          {renderDieFaceContent(die.size, die.value, pipToneClass, textToneClass)}
-                        </div>
-                        <div className="h-1/2 w-full flex items-center justify-center">
-                          {renderDieFaceContent(die.size, currVal, pipToneClass, textToneClass)}
-                        </div>
-                      </div>
-                    )}
-                  </div>
+                    </div>
+                  )}
 
                   {clickableForExert && (
                     <span className="rev-keep-color text-[10px] font-bold uppercase tracking-wider text-amber-300 mt-1 animate-pulse">
@@ -426,7 +494,7 @@ export default function DiscoRollOverlay({
             }`}
           >
             <div className="overflow-hidden min-h-0 flex justify-center">
-              <span className="pt-3 text-xs uppercase tracking-widest text-neutral-300">
+              <span className="pt-1.5 sm:pt-3 text-xs uppercase tracking-widest text-neutral-300">
                 Rolling...
               </span>
             </div>
@@ -442,17 +510,17 @@ export default function DiscoRollOverlay({
           }`}
         >
           <div className="overflow-hidden min-h-0">
-            <div className="space-y-4 pt-3">
+            <div className="space-y-2.5 sm:space-y-4 pt-1.5 sm:pt-3">
               {!outcome.isPureCoinflip && (
-                <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-lg border border-white/20 bg-black/40 text-sm font-sans">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="px-2 py-0.5 rounded bg-white/20 font-bold text-white tabular-nums">
+                <div className="flex flex-wrap items-center justify-between gap-2 sm:gap-3 px-3 py-2 sm:px-4 sm:py-3 rounded-lg border border-white/20 bg-black/40 text-xs sm:text-sm font-sans">
+                  <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                    <span className="px-1.5 sm:px-2 py-0.5 rounded bg-white/20 font-bold text-white tabular-nums">
                       Dice: {outcome.diceSum}
                     </span>
                     {session.baseModifiers.map((m, idx) => (
                       <span
                         key={idx}
-                        className={`rev-keep-color px-2 py-0.5 rounded border tabular-nums ${
+                        className={`rev-keep-color px-1.5 sm:px-2 py-0.5 rounded border tabular-nums ${
                           m.value >= 0
                             ? 'bg-green-950/75 border-green-700 text-green-300'
                             : 'bg-red-950/75 border-red-700 text-red-300'
@@ -462,14 +530,14 @@ export default function DiscoRollOverlay({
                       </span>
                     ))}
                     {session.destinyApplied && (
-                      <span className="rev-keep-color px-2 py-0.5 rounded bg-green-950/75 border border-green-700 text-green-300 tabular-nums">
+                      <span className="rev-keep-color px-1.5 sm:px-2 py-0.5 rounded bg-green-950/75 border border-green-700 text-green-300 tabular-nums">
                         +{session.destinyApplied.bonus} {session.destinyApplied.convictionName}
                       </span>
                     )}
                   </div>
-                  <div className="flex items-baseline gap-2 ml-auto">
-                    <span className="text-xs uppercase tracking-widest text-neutral-400 font-bold">Total</span>
-                    <span className="font-sans font-bold text-2xl text-white tabular-nums">
+                  <div className="flex items-baseline gap-1.5 sm:gap-2 ml-auto">
+                    <span className="text-[11px] sm:text-xs uppercase tracking-widest text-neutral-400 font-bold">Total</span>
+                    <span className="font-sans font-bold text-xl sm:text-2xl text-white tabular-nums">
                       {outcome.total}
                     </span>
                   </div>
@@ -478,9 +546,9 @@ export default function DiscoRollOverlay({
 
               {session.category === 'combat' ? combatResult : (
                 /* Verdict Box (Yellow on Radiant, Green on Success, Red on Failure) */
-                <div className={`rounded-xl border p-4 text-center space-y-3 transition-colors duration-300 ${verdictBoxClass}`}>
+                <div className={`rounded-xl border p-2.5 sm:p-4 text-center space-y-1.5 sm:space-y-3 transition-colors duration-300 ${verdictBoxClass}`}>
                   <div
-                    className={`font-spectral font-bold text-xl tracking-wider uppercase ${
+                    className={`font-sans font-bold text-lg sm:text-xl tracking-wider uppercase ${
                       outcome.outcomeTone === 'radiant'
                         ? 'rev-keep-color text-yellow-300 drop-shadow-[0_0_10px_rgba(250,204,21,0.45)]'
                         : ''
@@ -493,31 +561,61 @@ export default function DiscoRollOverlay({
                     (session.category === 'skill' ||
                       session.category === 'special_skill' ||
                       session.category === 'attribute') && (
-                      <div className="space-y-3 pt-2 border-t border-yellow-500/50 text-left">
-                        <p className="rev-keep-color text-xs text-yellow-100/90 leading-relaxed">
-                          Radiant Success (CL +4): Select restoration options below to apply when closing this roll.
+                      <div className="space-y-2 sm:space-y-3 pt-1.5 sm:pt-2 border-t border-yellow-500/50 text-left">
+                        <p className="rev-keep-color text-[11px] sm:text-xs text-yellow-100/90 leading-snug sm:leading-relaxed">
+                          Radiant Success (CL +4): Choose one restoration option below to apply when closing this roll.
                         </p>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                          <label className="rev-keep-color flex items-center gap-2 text-xs font-semibold cursor-pointer p-2 rounded border border-yellow-500/50 bg-yellow-900/35 hover:bg-yellow-900/55 text-yellow-100 transition-colors">
-                            <input
-                              type="checkbox"
-                              checked={radiantVigorSelected}
-                              onChange={(e) => setRadiantVigorSelected(e.target.checked)}
-                              className="w-4 h-4 rounded"
-                              style={{ accentColor: '#facc15' }}
-                            />
+                        <div className="grid grid-cols-2 gap-1.5 sm:gap-2" role="radiogroup" aria-label="Radiant Success restoration choice">
+                          <button
+                            type="button"
+                            role="radio"
+                            aria-checked={radiantChoice === 'vigor'}
+                            onClick={() =>
+                              setRadiantChoice((prev) => (prev === 'vigor' ? 'none' : 'vigor'))
+                            }
+                            className={`rev-keep-color flex items-center gap-1.5 sm:gap-2 text-[11px] sm:text-xs font-semibold cursor-pointer p-1.5 sm:p-2 rounded border transition-colors text-left ${
+                              radiantChoice === 'vigor'
+                                ? 'border-yellow-400 bg-yellow-900/65 text-yellow-50'
+                                : 'border-yellow-500/50 bg-yellow-900/30 hover:bg-yellow-900/50 text-yellow-100'
+                            }`}
+                          >
+                            <span
+                              aria-hidden="true"
+                              className={`w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                                radiantChoice === 'vigor' ? 'border-yellow-300' : 'border-yellow-400/60'
+                              }`}
+                            >
+                              {radiantChoice === 'vigor' && (
+                                <span className="w-2 h-2 rounded-full bg-yellow-300" />
+                              )}
+                            </span>
                             <span>Restore 3 Vigor</span>
-                          </label>
-                          <label className="rev-keep-color flex items-center gap-2 text-xs font-semibold cursor-pointer p-2 rounded border border-yellow-500/50 bg-yellow-900/35 hover:bg-yellow-900/55 text-yellow-100 transition-colors">
-                            <input
-                              type="checkbox"
-                              checked={radiantStrainSelected}
-                              onChange={(e) => setRadiantStrainSelected(e.target.checked)}
-                              className="w-4 h-4 rounded"
-                              style={{ accentColor: '#facc15' }}
-                            />
+                          </button>
+                          <button
+                            type="button"
+                            role="radio"
+                            aria-checked={radiantChoice === 'strain'}
+                            onClick={() =>
+                              setRadiantChoice((prev) => (prev === 'strain' ? 'none' : 'strain'))
+                            }
+                            className={`rev-keep-color flex items-center gap-1.5 sm:gap-2 text-[11px] sm:text-xs font-semibold cursor-pointer p-1.5 sm:p-2 rounded border transition-colors text-left ${
+                              radiantChoice === 'strain'
+                                ? 'border-yellow-400 bg-yellow-900/65 text-yellow-50'
+                                : 'border-yellow-500/50 bg-yellow-900/30 hover:bg-yellow-900/50 text-yellow-100'
+                            }`}
+                          >
+                            <span
+                              aria-hidden="true"
+                              className={`w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                                radiantChoice === 'strain' ? 'border-yellow-300' : 'border-yellow-400/60'
+                              }`}
+                            >
+                              {radiantChoice === 'strain' && (
+                                <span className="w-2 h-2 rounded-full bg-yellow-300" />
+                              )}
+                            </span>
                             <span>Restore 3 Strain</span>
-                          </label>
+                          </button>
                         </div>
                       </div>
                     )}
@@ -529,18 +627,18 @@ export default function DiscoRollOverlay({
                 className={`grid transition-[grid-template-rows,opacity] duration-300 ease-out ${
                   destinyMenuOpen
                     ? 'grid-rows-[1fr] opacity-100'
-                    : 'grid-rows-[0fr] opacity-0 pointer-events-none'
+                    : '!mt-0 grid-rows-[0fr] opacity-0 pointer-events-none'
                 }`}
               >
                 <div className="overflow-hidden min-h-0">
-                  <div className="rounded-xl border border-white/30 bg-black/80 p-3.5 space-y-2">
-                    <div className="flex items-center justify-between text-xs font-bold uppercase tracking-wider text-cyan-300">
+                  <div className="rounded-xl border border-white/30 bg-black/80 p-2.5 sm:p-3.5 space-y-1.5 sm:space-y-2">
+                    <div className="flex items-center justify-between text-[11px] sm:text-xs font-bold uppercase tracking-wider text-cyan-300">
                       <span>Spend 1 Destiny Point — Choose Conviction</span>
                       <button type="button" onClick={() => setDestinyMenuOpen(false)} className="text-neutral-400 hover:text-white">
                         Close
                       </button>
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div className="grid grid-cols-2 gap-1.5 sm:gap-2">
                       {namedConvictions.map((conv) => {
                         const sColor = getSeasonHex(conv.season);
                         return (
@@ -551,16 +649,16 @@ export default function DiscoRollOverlay({
                               setDestinyMenuOpen(false);
                               onSpendDestiny(conv);
                             }}
-                            className="px-3 py-2 rounded-lg border border-white/20 bg-black/50 hover:bg-white/10 flex items-center justify-between gap-2 text-left"
+                            className="px-2 py-1.5 sm:px-3 sm:py-2 rounded-lg border border-white/20 bg-black/50 hover:bg-white/10 flex items-center justify-between gap-2 text-left"
                           >
-                            <div className="flex items-center gap-2 min-w-0">
-                              <span className="w-2.5 h-2.5 rotate-45 shrink-0" style={{ backgroundColor: sColor }} />
+                            <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+                              <span className="w-2 h-2 sm:w-2.5 sm:h-2.5 rotate-45 shrink-0" style={{ backgroundColor: sColor }} />
                               <div className="min-w-0">
-                                <div className="text-sm font-bold text-white truncate">{conv.name}</div>
-                                <div className="text-[10px] uppercase text-neutral-400">{conv.season}</div>
+                                <div className="text-xs sm:text-sm font-bold text-white truncate">{conv.name}</div>
+                                <div className="text-[9px] sm:text-[10px] uppercase text-neutral-400">{conv.season}</div>
                               </div>
                             </div>
-                            <span className="font-bold text-cyan-300 tabular-nums">+{conv.rank}</span>
+                            <span className="font-bold text-xs sm:text-sm text-cyan-300 tabular-nums">+{conv.rank}</span>
                           </button>
                         );
                       })}
@@ -571,7 +669,7 @@ export default function DiscoRollOverlay({
 
               {/* Post-Roll Actions */}
               {isThreeD6 && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div className="grid grid-cols-2 gap-2 sm:gap-2.5">
                   <button
                     type="button"
                     disabled={!canExert}
@@ -579,7 +677,7 @@ export default function DiscoRollOverlay({
                       setDestinyMenuOpen(false);
                       setPickDieForExert((prev) => !prev);
                     }}
-                    className={`min-h-[44px] px-3 py-2 rounded-lg border text-xs font-bold uppercase tracking-wider transition-colors flex flex-col items-center justify-center ${
+                    className={`min-h-[38px] sm:min-h-[44px] px-2 py-1.5 sm:px-3 sm:py-2 rounded-lg border text-[11px] sm:text-xs font-bold uppercase tracking-wider transition-colors flex flex-col items-center justify-center text-center leading-tight ${
                       pickDieForExert
                         ? 'rev-keep-color bg-amber-900 border-amber-400 text-amber-100'
                         : canExert
@@ -597,7 +695,7 @@ export default function DiscoRollOverlay({
                       setPickDieForExert(false);
                       setDestinyMenuOpen((prev) => !prev);
                     }}
-                    className={`min-h-[44px] px-3 py-2 rounded-lg border text-xs font-bold uppercase tracking-wider transition-colors flex flex-col items-center justify-center ${
+                    className={`min-h-[38px] sm:min-h-[44px] px-2 py-1.5 sm:px-3 sm:py-2 rounded-lg border text-[11px] sm:text-xs font-bold uppercase tracking-wider transition-colors flex flex-col items-center justify-center text-center leading-tight ${
                       session.destinyApplied
                         ? 'rev-keep-color bg-cyan-950 border-cyan-600 text-cyan-200'
                         : canSpendDestiny
@@ -618,12 +716,12 @@ export default function DiscoRollOverlay({
         </div>
 
         {/* Accept Button */}
-        <div className="pt-5">
+        <div className="pt-2.5 sm:pt-5">
           <button
             type="button"
             disabled={!allSettled || isClosing}
             onClick={handleAcceptClick}
-            className={`w-full min-h-[48px] rounded-lg font-bold text-base uppercase tracking-[0.2em] transition-all ${
+            className={`w-full min-h-[42px] sm:min-h-[48px] rounded-lg font-bold text-sm sm:text-base uppercase tracking-[0.2em] transition-all ${
               allSettled && !isClosing
                 ? 'bg-white hover:bg-neutral-200 text-black cursor-pointer shadow-xl'
                 : 'bg-white/20 text-neutral-400 cursor-not-allowed'

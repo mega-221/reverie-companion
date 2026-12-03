@@ -590,33 +590,35 @@ export default function CharacterList({
             {chars.length} {chars.length === 1 ? 'character' : 'characters'} · Click to inspect · Double-click or Open → for sheet
           </p>
         </div>
-        <button
-          type="button"
-          disabled={loading || Boolean(error) || importing || creating || compendiumLoading}
-          title={compendiumLoading ? 'Wait for the database compendium to load' : 'Import a character JSON file'}
-          onClick={() => importInputRef.current?.click()}
-          className="rev-btn-secondary px-4 py-2.5 font-bold shadow-sm flex items-center gap-2 shrink-0 text-sm disabled:opacity-50"
-        >
-          {importing ? 'Importing...' : 'Import JSON'}
-        </button>
-        <input
-          ref={importInputRef}
-          type="file"
-          accept=".json,application/json"
-          className="hidden"
-          onChange={handleImportFile}
-        />
-        <button
-          onClick={() => {
-            setNewCharName('');
-            setNewCharLevel(0);
-            setCreateError(null);
-            setIsCreateModalOpen(true);
-          }}
-          className="rev-btn-primary px-5 py-2.5 font-bold shadow-sm flex items-center gap-2 shrink-0 text-sm"
-        >
-          <span>+ New Character</span>
-        </button>
+        <div className="flex items-center gap-2 w-full sm:w-auto shrink-0">
+          <button
+            type="button"
+            disabled={loading || Boolean(error) || importing || creating || compendiumLoading}
+            title={compendiumLoading ? 'Wait for the database compendium to load' : 'Import a character JSON file'}
+            onClick={() => importInputRef.current?.click()}
+            className="flex-1 sm:flex-none h-10 rev-btn-secondary px-4 font-bold shadow-sm inline-flex items-center justify-center gap-2 shrink-0 text-sm whitespace-nowrap disabled:opacity-50"
+          >
+            {importing ? 'Importing...' : 'Import JSON'}
+          </button>
+          <input
+            ref={importInputRef}
+            type="file"
+            accept=".json,application/json"
+            className="hidden"
+            onChange={handleImportFile}
+          />
+          <button
+            onClick={() => {
+              setNewCharName('');
+              setNewCharLevel(0);
+              setCreateError(null);
+              setIsCreateModalOpen(true);
+            }}
+            className="flex-1 sm:flex-none h-10 rev-btn-primary px-5 font-bold shadow-sm inline-flex items-center justify-center gap-2 shrink-0 text-sm whitespace-nowrap"
+          >
+            <span>+ New Character</span>
+          </button>
+        </div>
       </div>
 
       {importError && (

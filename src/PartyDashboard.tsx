@@ -146,7 +146,7 @@ export default function PartyDashboard({
             setNewPartyDescription('');
             setIsCreateOpen(true);
           }}
-          className="rev-btn-primary w-full sm:w-auto justify-center px-5 py-2.5 font-bold shadow-sm flex items-center gap-2 shrink-0 text-sm"
+          className="h-10 rev-btn-primary w-full sm:w-auto justify-center px-5 font-bold shadow-sm inline-flex items-center gap-2 shrink-0 text-sm"
         >
           <span>+ Create Party</span>
         </button>

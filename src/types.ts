@@ -229,8 +229,33 @@ export type NpcItem = InventoryItem & {
   mainHandMode?: '1H' | '2H' | '';
 };
 
+export type NpcTrackers = {
+  vigor: number;
+  tvg: number;
+  strain: number;
+  dp: number;
+  ap: number;
+};
+
+export type PartyNpcVitalsSyncPayload = {
+  npc_id: string;
+  party_id: string;
+  name?: string;
+  vigor: number;
+  tvg?: number;
+  vigorMax: number;
+  strain: number;
+  strainMax: number;
+  dp: number;
+  dpMax: number;
+  ap: number;
+  apMax: number;
+  updated_at: string;
+};
+
 export type CustomNpc = {
   id: string;
+  partyId?: string;
   name: string;
   role: string;
   className: string;
@@ -252,6 +277,7 @@ export type CustomNpc = {
     resists: string;
     armourName: string;
   };
+  trackers?: NpcTrackers;
   attributes: { grt: number; ref: number; int: number; psy: number };
   skills: Record<string, number>;
   convictions: { season: string; name: string; statement: string; rank: number }[];

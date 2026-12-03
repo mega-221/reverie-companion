@@ -191,7 +191,7 @@ export default function PartyDateTransitionPopup({
       aria-labelledby="party-date-transition-title"
       onClick={handleClose}
       className={`fixed inset-0 z-[285] flex items-center justify-center p-6 cursor-pointer transition-all duration-500 ease-out ${
-        visible ? 'opacity-100 rev-roll-blur bg-black/35' : 'opacity-0 backdrop-blur-none bg-black/0'
+        visible ? 'opacity-100 rev-roll-blur bg-black/35' : 'opacity-0 rev-roll-blur-none bg-black/0'
       }`}
     >
       <div

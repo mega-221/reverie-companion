@@ -14,9 +14,11 @@ import {
   getAttributeInjuryPenalty,
   getBurdenPenalty,
   isAttributeAffectedByBurden,
+  getEquippedArmourInfo,
 } from '../../../calc';
 import {
   calculateTierFromLevel,
+  getSignatureSkills,
   isSkillInspired,
   getSkillMaxRank,
   getSpendableXp,
@@ -45,6 +47,11 @@ export function LevelUpModal({ char, levelUpTarget, setLevelUpTarget, handleAdva
   let isOutOfAttrPts = false;
   let injuryPenalty = 0;
   let burdenPenalty = 0;
+  let isSignature = false;
+  let isFromOrigin = false;
+  let affectingInjuries: Array<{ name: string; severity: number }> = [];
+  let hasStealthDisadvantage = false;
+  const armourInfo = getEquippedArmourInfo(char.data, getEntryByName);
 
   if (levelUpTarget.type === 'attribute') {
     title = `${ATTRIBUTE_NAMES[levelUpTarget.key as keyof typeof ATTRIBUTE_NAMES]}`;
@@ -65,15 +72,21 @@ export function LevelUpModal({ char, levelUpTarget, setLevelUpTarget, handleAdva
     minRank = getMinSkillRank(levelUpTarget.key, char);
     maxRank = getSkillMaxRank(levelUpTarget.key, char.data.attributes[attr], minRank, char.data);
     baseCost = currentRank < 8 ? SKILL_XP_COSTS[currentRank] : 0;
+    isSignature = getSignatureSkills(char.data).has(levelUpTarget.key);
+    isFromOrigin = Boolean(char.data.identity.inspirations?.includes(levelUpTarget.key));
     isInspired = isSkillInspired(levelUpTarget.key, char.data);
     xpCost = isInspired ? Math.max(0, baseCost - 1) : baseCost;
     isMaxed = currentRank >= maxRank;
     isMinned = currentRank <= minRank;
 
     injuryPenalty = getAttributeInjuryPenalty(char.data.trackers.injuries, String(attr).toUpperCase());
+    affectingInjuries = char.data.trackers.injuries.filter((inj: any) =>
+      inj.affectedAttributes?.includes(String(attr).toUpperCase())
+    );
     if (isAttributeAffectedByBurden(String(attr))) {
       burdenPenalty = getBurdenPenalty(char.data, getEntryByName);
     }
+    hasStealthDisadvantage = levelUpTarget.key === 'Stealth' && Boolean(armourInfo?.stealthDisadvantage);
   } else if (levelUpTarget.type === 'specialSkill') {
     const skill = char.data.specialSkills[levelUpTarget.index];
     title = skill.name || 'Special Skill';
@@ -87,12 +100,17 @@ export function LevelUpModal({ char, levelUpTarget, setLevelUpTarget, handleAdva
     minRank = getMinSkillRank(skill.name, char);
     maxRank = getSkillMaxRank(skill.name, char.data.attributes[attr], minRank, char.data);
     baseCost = currentRank < 8 ? SKILL_XP_COSTS[currentRank] : 0;
+    isSignature = getSignatureSkills(char.data).has(skill.name);
+    isFromOrigin = Boolean(char.data.identity.inspirations?.includes(skill.name));
     isInspired = isSkillInspired(skill.name, char.data);
     xpCost = isInspired ? Math.max(0, baseCost - 1) : baseCost;
     isMaxed = currentRank >= maxRank;
     isMinned = currentRank <= minRank;
 
     injuryPenalty = getAttributeInjuryPenalty(char.data.trackers.injuries, String(attr).toUpperCase());
+    affectingInjuries = char.data.trackers.injuries.filter((inj: any) =>
+      inj.affectedAttributes?.includes(String(attr).toUpperCase())
+    );
     if (isAttributeAffectedByBurden(String(attr))) {
       burdenPenalty = getBurdenPenalty(char.data, getEntryByName);
     }
@@ -122,35 +140,57 @@ export function LevelUpModal({ char, levelUpTarget, setLevelUpTarget, handleAdva
             </div>
           )}
           
-          <div className="bg-black/20 rounded-lg p-3 border border-gray-700 flex flex-col items-center justify-center shadow-inner">
-            <div className="text-xs text-gray-500 font-bold uppercase tracking-wider mb-1">Current Rank</div>
-            <div className="text-3xl font-bold text-white mb-2">{currentRank} <span className="text-lg text-gray-500 font-normal">/ {maxRank}</span></div>
+          <div className="bg-black/20 rounded-lg p-3 border border-gray-700 flex flex-col items-center justify-center shadow-inner gap-2">
+            <div className="flex flex-col items-center">
+              <div className="text-xs text-gray-500 font-bold uppercase tracking-wider mb-1">Current Rank</div>
+              <div className="text-3xl font-bold text-white leading-none">{currentRank} <span className="text-lg text-gray-500 font-normal">/ {maxRank}</span></div>
+            </div>
             
             {totalPenalty > 0 && (
-              <div className="rev-keep-color text-xs text-red-400 font-bold bg-red-950/40 px-2 py-1 rounded border border-red-900/50 mb-2 text-center">
-                Effective Rank: {currentRank - totalPenalty} <br/>
-                <span className="text-[10px] font-normal text-red-300">
+              <div className="rev-keep-color w-full text-xs text-red-400 font-bold bg-red-950/40 px-2.5 py-1.5 rounded border border-red-900/50 text-center">
+                Effective Rank: {currentRank - totalPenalty} (Roll Penalty: -{totalPenalty})
+                <div className="text-[10px] font-normal text-red-300 mt-0.5">
                   {[
-                    injuryPenalty > 0 ? `-${injuryPenalty} from Injuries` : '',
-                    burdenPenalty > 0 ? `-${burdenPenalty} from Burden` : '',
-                  ].filter(Boolean).join(', ')}
-                </span>
+                    injuryPenalty > 0
+                      ? `Injuries (-${injuryPenalty}): ${affectingInjuries.map((inj) => `${inj.name} (-${inj.severity})`).join(', ')}`
+                      : '',
+                    burdenPenalty > 0 ? `Overburdened (-${burdenPenalty})` : '',
+                  ].filter(Boolean).join(' · ')}
+                </div>
+              </div>
+            )}
+
+            {levelUpTarget.type !== 'attribute' && (isSignature || isInspired || minRank > 0 || hasStealthDisadvantage) && (
+              <div className="w-full flex flex-col gap-1.5">
+                {isSignature && (
+                  <div className="rev-keep-color text-[11px] text-cyan-300 font-semibold bg-cyan-950/35 px-2.5 py-1 rounded border border-cyan-500/40 text-center">
+                    Signature Skill: Max Rank 8 regardless of attribute · -1 XP cost
+                  </div>
+                )}
+                {(isFromOrigin || (isInspired && !isSignature)) && (
+                  <div className="rev-keep-color text-[11px] text-yellow-400 font-semibold bg-yellow-950/30 px-2.5 py-1 rounded border border-yellow-600/40 text-center">
+                    Inspiration ({char.data.identity.origin || 'Origin'}): -1 XP cost
+                  </div>
+                )}
+                {minRank > 0 && (
+                  <div className="text-[11px] text-gray-300 font-semibold bg-black/35 px-2.5 py-1 rounded border border-gray-700 text-center">
+                    Origin Minimum Bound: Rank {minRank} ({char.data.identity.origin})
+                  </div>
+                )}
+                {hasStealthDisadvantage && (
+                  <div className="rev-keep-color text-[11px] text-amber-300 font-semibold bg-amber-950/40 px-2.5 py-1 rounded border border-amber-700/60 text-center">
+                    Stealth Disadvantage: {armourInfo?.category} Armour ({armourInfo?.name})
+                  </div>
+                )}
               </div>
             )}
 
             {levelUpTarget.type !== 'attribute' && (
               isMaxed ? (
-                <div className="text-xs text-blue-400 font-bold bg-blue-900/30 px-2 py-1 rounded">Maximum Rank Reached</div>
+                <div className="text-xs text-blue-400 font-bold bg-blue-900/30 px-2.5 py-1 rounded">Maximum Rank Reached</div>
               ) : (
-                <div className="flex flex-col items-center gap-1">
-                  <div className="text-xs text-blue-400 font-bold bg-blue-900/30 px-2 py-1 rounded">
-                    Next Rank Cost: {xpCost} XP
-                  </div>
-                  {isInspired && (
-                    <div className="text-[10px] text-yellow-500 font-bold bg-yellow-900/20 px-2 py-0.5 rounded border border-yellow-700/50">
-                      Inspiration Discount: -1 XP
-                    </div>
-                  )}
+                <div className="text-xs text-blue-400 font-bold bg-blue-900/30 px-2.5 py-1 rounded">
+                  Next Rank Cost: {xpCost} XP
                 </div>
               )
             )}

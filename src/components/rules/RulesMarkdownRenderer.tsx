@@ -584,12 +584,14 @@ function syncParsedWithCompendium(
       : classIntro;
 
     const outBlocks: Block[] = [];
-    let currentSourceName: string = clsEntry.name;
+    let currentSourceName: string | null = null;
     let bucketStaticAbilities: Extract<Block, { type: 'ability' }>[] = [];
     let bucketPrefix: Block[] = [];
 
     const flushClassBucket = () => {
-      const dbAbs = abilitiesBySourceLower.get(currentSourceName.toLowerCase()) || [];
+      const dbAbs = currentSourceName
+        ? abilitiesBySourceLower.get(currentSourceName.toLowerCase()) || []
+        : [];
       if (dbAbs.length === 0) {
         outBlocks.push(...bucketPrefix, ...bucketStaticAbilities);
       } else {
@@ -622,8 +624,10 @@ function syncParsedWithCompendium(
         outBlocks.push(b);
         if (/^Path:\s*/i.test(b.text)) {
           currentSourceName = b.text.replace(/^Path:\s*/i, '').trim();
-        } else {
+        } else if (/^Class Features$/i.test(b.text.trim())) {
           currentSourceName = clsEntry.name;
+        } else {
+          currentSourceName = null;
         }
         continue;
       }

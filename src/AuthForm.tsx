@@ -1,14 +1,46 @@
 import { useState } from 'react';
 import { supabase } from './supabase';
 
+type AuthMode = 'signin' | 'signup' | 'forgot';
+
+function PasswordToggleButton({
+  visible,
+  onToggle,
+}: {
+  visible: boolean;
+  onToggle: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      aria-label={visible ? 'Hide password' : 'Show password'}
+      title={visible ? 'Hide password' : 'Show password'}
+      className="absolute right-2.5 top-1/2 -translate-y-1/2 px-1.5 py-1 text-xs font-bold rounded hover:bg-white/10 transition-colors"
+      style={{ color: 'var(--rev-text-muted)' }}
+    >
+      {visible ? 'Hide' : 'Show'}
+    </button>
+  );
+}
+
 export default function AuthForm() {
   const [email, setEmail] = useState('');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
-  const [isSignUp, setIsSignUp] = useState(false);
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [mode, setMode] = useState<AuthMode>('signin');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+
+  function switchMode(next: AuthMode) {
+    setMode(next);
+    setError(null);
+    setMessage(null);
+    setConfirmPassword('');
+  }
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -16,19 +48,51 @@ export default function AuthForm() {
     setError(null);
     setMessage(null);
 
-    if (isSignUp) {
+    const normalizedEmail = email.trim();
+
+    if (mode === 'forgot') {
+      if (!normalizedEmail) {
+        setError('Please enter your email address.');
+        setLoading(false);
+        return;
+      }
+
+      const { error: resetError } = await supabase.auth.resetPasswordForEmail(normalizedEmail, {
+        redirectTo: window.location.origin,
+      });
+
+      if (resetError) {
+        setError(resetError.message);
+      } else {
+        setMessage('Password reset email sent. Check your inbox for the recovery link.');
+      }
+      setLoading(false);
+      return;
+    }
+
+    if (mode === 'signup') {
       if (!username.trim()) {
         setError('Username is required for sign up.');
         setLoading(false);
         return;
       }
+      if (password.length < 6) {
+        setError('Password must be at least 6 characters.');
+        setLoading(false);
+        return;
+      }
+      if (password !== confirmPassword) {
+        setError('Passwords do not match.');
+        setLoading(false);
+        return;
+      }
 
-      const { data: signUpData, error: signUpError } = await supabase.auth.signUp({ 
-        email, 
+      const { data: signUpData, error: signUpError } = await supabase.auth.signUp({
+        email: normalizedEmail,
         password,
         options: {
-          data: { username: username.trim() }
-        }
+          data: { username: username.trim() },
+        },
       });
 
       if (signUpError) {
@@ -38,37 +102,40 @@ export default function AuthForm() {
           await supabase.from('profiles').upsert({
             id: signUpData.user.id,
             username: username.trim(),
-            email: email.trim().toLowerCase(),
+            email: normalizedEmail.toLowerCase(),
           });
         }
-        setMessage('Account created! You can now sign in.');
+        setMessage('Account created! Check your email if confirmation is required, or sign in now.');
       }
     } else {
-      const { data: signInData, error: signInError } = await supabase.auth.signInWithPassword({ email, password });
+      const { data: signInData, error: signInError } = await supabase.auth.signInWithPassword({
+        email: normalizedEmail,
+        password,
+      });
       if (signInError) {
         setError(signInError.message);
       } else if (signInData.user) {
-        // Ensure profile exists on sign in
-        const metaName = signInData.user.user_metadata?.username || email.split('@')[0];
-        await supabase.from('profiles').upsert({
-          id: signInData.user.id,
-          username: metaName,
-          email: email.trim().toLowerCase(),
-        }, { onConflict: 'id', ignoreDuplicates: true });
+        const metaName = signInData.user.user_metadata?.username || normalizedEmail.split('@')[0];
+        await supabase.from('profiles').upsert(
+          {
+            id: signInData.user.id,
+            username: metaName,
+            email: normalizedEmail.toLowerCase(),
+          },
+          { onConflict: 'id', ignoreDuplicates: true }
+        );
       }
     }
-    
+
     setLoading(false);
   }
 
   return (
     <div className="min-h-screen rev-canvas flex flex-col items-center justify-center p-4 font-sans">
-      
       <div className="w-full max-w-md animate-in fade-in zoom-in-95 duration-300">
-        
         {/* Header */}
         <div className="text-center mb-10">
-          <h1 
+          <h1
             className="text-4xl sm:text-5xl font-spectral uppercase mb-3 tracking-[0.35em]"
             style={{ color: 'var(--rev-text-bright)' }}
           >
@@ -82,25 +149,28 @@ export default function AuthForm() {
         {/* Form Panel */}
         <div className="sheet-panel shadow-sm overflow-hidden">
           <div className="p-8 flex flex-col gap-5">
-            
             <h2 className="text-xl font-bold border-b rev-divider pb-3 mb-2" style={{ color: 'var(--rev-text)' }}>
-              {isSignUp ? 'Create an Account' : 'Sign In'}
+              {mode === 'signup'
+                ? 'Create an Account'
+                : mode === 'forgot'
+                ? 'Reset Password'
+                : 'Sign In'}
             </h2>
 
             {error && (
-              <div className="sheet-panel-red text-sm p-3" style={{ color: 'var(--rev-accent-text)' }}>
+              <div className="sheet-panel-red text-sm p-3" role="alert" style={{ color: 'var(--rev-accent-text)' }}>
                 {error}
               </div>
             )}
-            
+
             {message && (
-              <div className="bg-green-950/40 border border-green-900 text-green-300 text-sm p-3 rounded-lg">
+              <div className="bg-green-950/40 border border-green-900 text-green-300 text-sm p-3 rounded-lg" role="status">
                 {message}
               </div>
             )}
 
             <form onSubmit={handleSubmit} className="flex flex-col gap-4">
-              {isSignUp && (
+              {mode === 'signup' && (
                 <label className="flex flex-col text-sm font-bold" style={{ color: 'var(--rev-text-muted)' }}>
                   Username
                   <input
@@ -126,45 +196,94 @@ export default function AuthForm() {
                 />
               </label>
 
-              <label className="flex flex-col text-sm font-bold" style={{ color: 'var(--rev-text-muted)' }}>
-                Password
-                <input
-                  type="password"
-                  required
-                  className="rev-input p-3 mt-1 font-normal shadow-inner"
-                  placeholder="••••••••"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                />
-              </label>
+              {mode !== 'forgot' && (
+                <label className="flex flex-col text-sm font-bold" style={{ color: 'var(--rev-text-muted)' }}>
+                  <div className="flex items-center justify-between">
+                    <span>Password</span>
+                    {mode === 'signin' && (
+                      <button
+                        type="button"
+                        onClick={() => switchMode('forgot')}
+                        className="text-xs font-semibold hover:underline"
+                        style={{ color: 'var(--rev-accent-text)' }}
+                      >
+                        Forgot password?
+                      </button>
+                    )}
+                  </div>
+                  <div className="relative mt-1">
+                    <input
+                      type={showPassword ? 'text' : 'password'}
+                      required
+                      className="rev-input w-full p-3 pr-14 font-normal shadow-inner"
+                      placeholder="••••••••"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                    />
+                    <PasswordToggleButton
+                      visible={showPassword}
+                      onToggle={() => setShowPassword((prev) => !prev)}
+                    />
+                  </div>
+                </label>
+              )}
+
+              {mode === 'signup' && (
+                <label className="flex flex-col text-sm font-bold" style={{ color: 'var(--rev-text-muted)' }}>
+                  Confirm Password
+                  <div className="relative mt-1">
+                    <input
+                      type={showPassword ? 'text' : 'password'}
+                      required
+                      className="rev-input w-full p-3 pr-14 font-normal shadow-inner"
+                      placeholder="••••••••"
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                    />
+                  </div>
+                </label>
+              )}
 
               <button
                 type="submit"
                 disabled={loading}
                 className="mt-4 rev-btn-primary font-bold py-3 shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
               >
-                {loading ? 'Processing...' : isSignUp ? 'Sign Up' : 'Sign In'}
+                {loading
+                  ? 'Processing...'
+                  : mode === 'signup'
+                  ? 'Sign Up'
+                  : mode === 'forgot'
+                  ? 'Send Reset Link'
+                  : 'Sign In'}
               </button>
             </form>
 
-            <div className="flex justify-center mt-4">
-              <button
-                type="button"
-                onClick={() => {
-                  setIsSignUp(!isSignUp);
-                  setError(null);
-                  setMessage(null);
-                }}
-                className="text-sm font-bold transition-colors"
-                style={{ color: 'var(--rev-text-faint)' }}
-              >
-                {isSignUp ? 'Already have an account? Sign In' : "Don't have an account? Sign Up"}
-              </button>
+            <div className="flex flex-col items-center gap-2 mt-4">
+              {mode === 'forgot' ? (
+                <button
+                  type="button"
+                  onClick={() => switchMode('signin')}
+                  className="text-sm font-bold transition-colors"
+                  style={{ color: 'var(--rev-text-faint)' }}
+                >
+                  ← Back to Sign In
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => switchMode(mode === 'signup' ? 'signin' : 'signup')}
+                  className="text-sm font-bold transition-colors"
+                  style={{ color: 'var(--rev-text-faint)' }}
+                >
+                  {mode === 'signup'
+                    ? 'Already have an account? Sign In'
+                    : "Don't have an account? Sign Up"}
+                </button>
+              )}
             </div>
-
           </div>
         </div>
-        
       </div>
     </div>
   );

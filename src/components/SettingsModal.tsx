@@ -20,6 +20,7 @@ export type SheetSettingsConfig = {
   ownerId: string;
   isOwner: boolean;
   onExport: () => void;
+  onPrint?: () => void;
   onSettingsSaved: (result: { editors: AllowedEditor[]; dynamicTheme: boolean }) => void;
 };
 
@@ -46,7 +47,16 @@ export default function SettingsModal({
 
   // Profile tab state
   const [username, setUsername] = useState(currentUsername);
+  const [emailInput, setEmailInput] = useState(userEmail);
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [showNewPassword, setShowNewPassword] = useState(false);
+  const [deleteConfirmText, setDeleteConfirmText] = useState('');
+  const [isDeleteConfirmOpen, setIsDeleteConfirmOpen] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
+  const [savingEmail, setSavingEmail] = useState(false);
+  const [savingPassword, setSavingPassword] = useState(false);
+  const [deletingAccount, setDeletingAccount] = useState(false);
   const [profileSuccess, setProfileSuccess] = useState<string | null>(null);
   const [profileError, setProfileError] = useState<string | null>(null);
 
@@ -60,7 +70,7 @@ export default function SettingsModal({
   const [exportError, setExportError] = useState<string | null>(null);
   const [partySuggestions, setPartySuggestions] = useState<ProfileSuggestion[]>([]);
 
-  const isBusy = savingProfile || savingSheet || lookingUp;
+  const isBusy = savingProfile || savingEmail || savingPassword || deletingAccount || savingSheet || lookingUp;
 
   useBodyScrollLock(isOpen);
 
@@ -68,10 +78,16 @@ export default function SettingsModal({
     if (!isOpen) return;
     setActiveTab('general');
     setUsername(currentUsername);
+    setEmailInput(userEmail);
+    setNewPassword('');
+    setConfirmNewPassword('');
+    setShowNewPassword(false);
+    setDeleteConfirmText('');
+    setIsDeleteConfirmOpen(false);
     setProfileSuccess(null);
     setProfileError(null);
     setExportError(null);
-  }, [currentUsername, isOpen]);
+  }, [currentUsername, userEmail, isOpen]);
 
   useEffect(() => {
     if (!isOpen || !sheetConfig) return;
@@ -192,6 +208,92 @@ export default function SettingsModal({
       setProfileError(err?.message || 'Failed to update profile.');
     } finally {
       setSavingProfile(false);
+    }
+  }
+
+  async function handleUpdateEmail(e: React.FormEvent) {
+    e.preventDefault();
+    const trimmed = emailInput.trim().toLowerCase();
+    if (!trimmed || savingEmail) return;
+    if (trimmed === userEmail.toLowerCase()) {
+      setProfileError('Enter a different email address to update.');
+      return;
+    }
+
+    setSavingEmail(true);
+    setProfileSuccess(null);
+    setProfileError(null);
+    try {
+      const { error } = await supabase.auth.updateUser({ email: trimmed });
+      if (error) throw error;
+      setProfileSuccess('Email update initiated. Check both your old and new inbox to confirm the change.');
+    } catch (err: any) {
+      setProfileError(err?.message || 'Failed to update email address.');
+    } finally {
+      setSavingEmail(false);
+    }
+  }
+
+  async function handleChangePassword(e: React.FormEvent) {
+    e.preventDefault();
+    if (savingPassword) return;
+    if (newPassword.length < 6) {
+      setProfileError('New password must be at least 6 characters.');
+      return;
+    }
+    if (newPassword !== confirmNewPassword) {
+      setProfileError('New passwords do not match.');
+      return;
+    }
+
+    setSavingPassword(true);
+    setProfileSuccess(null);
+    setProfileError(null);
+    try {
+      const { error } = await supabase.auth.updateUser({ password: newPassword });
+      if (error) throw error;
+      setNewPassword('');
+      setConfirmNewPassword('');
+      setProfileSuccess('Password updated.');
+    } catch (err: any) {
+      setProfileError(err?.message || 'Failed to update password.');
+    } finally {
+      setSavingPassword(false);
+    }
+  }
+
+  async function handleDeleteAccount() {
+    if (deletingAccount || deleteConfirmText.trim() !== 'DELETE') return;
+    setDeletingAccount(true);
+    setProfileError(null);
+    setProfileSuccess(null);
+
+    try {
+      // Remove user-owned records and local storage first
+      await supabase.from('party_members').delete().eq('user_id', userId);
+      await supabase.from('parties').delete().eq('owner_id', userId);
+      await supabase.from('characters').delete().eq('user_id', userId);
+      await supabase.from('profiles').delete().eq('id', userId);
+      await supabase.from('npcs').delete().eq('user_id', userId);
+
+      try {
+        window.localStorage.removeItem(`reverie_npcs_v1_${userId}`);
+      } catch {
+        // ignore storage errors
+      }
+
+      // Attempt self-delete RPC if provisioned in Supabase
+      const { error: rpcError } = await supabase.rpc('delete_user');
+      if (rpcError) {
+        // Even if server-side auth user RPC is not provisioned, data is cleared and we sign out
+        console.warn('delete_user RPC unavailable:', rpcError.message);
+      }
+
+      await supabase.auth.signOut();
+      onClose();
+    } catch (err: any) {
+      setProfileError(err?.message || 'Failed to delete account data.');
+      setDeletingAccount(false);
     }
   }
 
@@ -505,68 +607,173 @@ export default function SettingsModal({
             </div>
           </div>
         ) : activeTab === 'profile' || !sheetConfig ? (
-          <form onSubmit={handleSaveProfile} className="p-6 flex flex-col gap-5 overflow-y-auto">
+          <div className="p-6 flex flex-col gap-5 overflow-y-auto">
             {profileError && (
-              <div className="sheet-panel-red text-sm p-3" style={{ color: 'var(--rev-accent-text)' }}>
+              <div className="sheet-panel-red text-sm p-3" role="alert" style={{ color: 'var(--rev-accent-text)' }}>
                 {profileError}
               </div>
             )}
 
             {profileSuccess && (
-              <div className="bg-green-950/50 border border-green-900 text-green-300 text-sm p-3 rounded-lg">
+              <div className="bg-green-950/50 border border-green-900 text-green-300 text-sm p-3 rounded-lg" role="status">
                 {profileSuccess}
               </div>
             )}
 
-            <div className="flex flex-col gap-1.5">
-              <label
-                className="text-xs font-bold uppercase tracking-wider"
-                style={{ color: 'var(--rev-text-muted)' }}
-              >
-                Email Address
+            <form onSubmit={handleSaveProfile} className="flex flex-col gap-3">
+              <label className="flex flex-col text-xs font-bold uppercase tracking-wider" style={{ color: 'var(--rev-text-muted)' }}>
+                Username
+                <div className="flex gap-2 mt-1">
+                  <input
+                    type="text"
+                    required
+                    className="flex-1 min-w-0 rev-input p-2.5 font-normal shadow-inner text-sm"
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    disabled={isBusy}
+                  />
+                  <button
+                    type="submit"
+                    disabled={!username.trim() || isBusy}
+                    className="px-4 py-2.5 font-bold text-xs rev-btn-primary disabled:opacity-40 shrink-0"
+                  >
+                    {savingProfile ? 'Saving...' : 'Save Name'}
+                  </button>
+                </div>
               </label>
-              <input
-                type="email"
-                disabled
-                value={userEmail}
-                className="rev-input p-3 text-sm cursor-not-allowed select-none opacity-75"
-              />
-            </div>
+            </form>
 
-            <label className="flex flex-col text-sm font-bold" style={{ color: 'var(--rev-text-muted)' }}>
-              Username
+            <form onSubmit={handleUpdateEmail} className="flex flex-col gap-3 pt-4 border-t rev-divider">
+              <label className="flex flex-col text-xs font-bold uppercase tracking-wider" style={{ color: 'var(--rev-text-muted)' }}>
+                Email Address
+                <div className="flex gap-2 mt-1">
+                  <input
+                    type="email"
+                    required
+                    className="flex-1 min-w-0 rev-input p-2.5 font-normal shadow-inner text-sm"
+                    value={emailInput}
+                    onChange={(e) => setEmailInput(e.target.value)}
+                    disabled={isBusy}
+                  />
+                  <button
+                    type="submit"
+                    disabled={!emailInput.trim() || emailInput.trim().toLowerCase() === userEmail.toLowerCase() || isBusy}
+                    className="px-4 py-2.5 font-bold text-xs rev-btn-secondary disabled:opacity-40 shrink-0"
+                  >
+                    {savingEmail ? 'Updating...' : 'Update Email'}
+                  </button>
+                </div>
+              </label>
+            </form>
+
+            <form onSubmit={handleChangePassword} className="flex flex-col gap-3 pt-4 border-t rev-divider">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold uppercase tracking-wider" style={{ color: 'var(--rev-text-muted)' }}>
+                  Change Password
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowNewPassword((prev) => !prev)}
+                  className="text-xs font-semibold hover:underline"
+                  style={{ color: 'var(--rev-accent-text)' }}
+                >
+                  {showNewPassword ? 'Hide' : 'Show'}
+                </button>
+              </div>
               <input
-                type="text"
-                required
-                className="rev-input p-3 mt-1 font-normal shadow-inner text-base"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                disabled={savingProfile}
+                type={showNewPassword ? 'text' : 'password'}
+                placeholder="New password (min 6 characters)"
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                disabled={isBusy}
+                className="rev-input p-2.5 text-sm"
               />
-            </label>
+              <div className="flex gap-2">
+                <input
+                  type={showNewPassword ? 'text' : 'password'}
+                  placeholder="Confirm new password"
+                  value={confirmNewPassword}
+                  onChange={(e) => setConfirmNewPassword(e.target.value)}
+                  disabled={isBusy}
+                  className="flex-1 min-w-0 rev-input p-2.5 text-sm"
+                />
+                <button
+                  type="submit"
+                  disabled={!newPassword || !confirmNewPassword || isBusy}
+                  className="px-4 py-2.5 font-bold text-xs rev-btn-secondary disabled:opacity-40 shrink-0"
+                >
+                  {savingPassword ? 'Updating...' : 'Update Password'}
+                </button>
+              </div>
+            </form>
+
+            {/* Danger Zone */}
+            <div className="pt-4 border-t rev-divider flex flex-col gap-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold uppercase tracking-wider text-red-400">
+                  Delete Account Data
+                </span>
+                {!isDeleteConfirmOpen && (
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => setIsDeleteConfirmOpen(true)}
+                    className="px-3 py-1.5 text-xs font-bold rev-btn-danger disabled:opacity-40"
+                  >
+                    Delete Account...
+                  </button>
+                )}
+              </div>
+
+              {isDeleteConfirmOpen && (
+                <div className="rev-inset p-3 flex flex-col gap-2.5 border border-red-800/70">
+                  <p className="text-xs leading-relaxed" style={{ color: 'var(--rev-text-secondary)' }}>
+                    This permanently deletes all characters, parties you lead, custom NPCs, and profile data tied to your account, then signs you out. Type <strong>DELETE</strong> to confirm.
+                  </p>
+                  <input
+                    type="text"
+                    value={deleteConfirmText}
+                    onChange={(e) => setDeleteConfirmText(e.target.value)}
+                    placeholder="Type DELETE to confirm"
+                    disabled={deletingAccount}
+                    className="rev-input px-3 py-2 text-xs"
+                  />
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      disabled={deletingAccount}
+                      onClick={() => {
+                        setIsDeleteConfirmOpen(false);
+                        setDeleteConfirmText('');
+                      }}
+                      className="flex-1 py-2 text-xs font-bold rev-btn-secondary"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={deleteConfirmText.trim() !== 'DELETE' || deletingAccount}
+                      onClick={handleDeleteAccount}
+                      className="flex-1 py-2 text-xs font-bold rev-btn-danger disabled:opacity-40"
+                    >
+                      {deletingAccount ? 'Deleting...' : 'Confirm Delete'}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
 
             <div className="flex gap-3 w-full mt-1 pt-3 border-t rev-divider">
               <button
                 type="button"
                 onClick={onClose}
-                disabled={savingProfile}
+                disabled={isBusy}
                 className="flex-1 py-3 font-bold text-sm rev-btn-secondary disabled:opacity-50"
               >
                 Close
               </button>
-              <button
-                type="submit"
-                disabled={!username.trim() || savingProfile}
-                className={`flex-1 py-3 font-bold text-sm flex items-center justify-center ${
-                  !username.trim() || savingProfile
-                    ? 'rev-btn-secondary opacity-40 cursor-not-allowed'
-                    : 'rev-btn-primary shadow-sm'
-                }`}
-              >
-                {savingProfile ? 'Saving...' : 'Save'}
-              </button>
             </div>
-          </form>
+          </div>
         ) : (
           <div className="p-6 flex flex-col gap-5 overflow-y-auto">
             {sheetError && (
@@ -584,10 +791,10 @@ export default function SettingsModal({
             <div className="rev-inset p-3.5 flex flex-col gap-3">
               <div className="flex flex-col gap-1">
                 <span className="text-xs font-bold uppercase tracking-wider" style={{ color: 'var(--rev-text-bright)' }}>
-                  Export
+                  Export &amp; Print
                 </span>
                 <p className="text-[11px] leading-snug" style={{ color: 'var(--rev-text-muted)' }}>
-                  Downloads this sheet's character data as JSON for importing as a new character in Reverie Companion.
+                  Download this character as JSON for backup/import, or open a print-ready full sheet layout to print or save as PDF.
                 </p>
               </div>
               {exportError && (
@@ -595,13 +802,27 @@ export default function SettingsModal({
                   Export failed: {exportError}
                 </div>
               )}
-              <button
-                type="button"
-                onClick={handleSheetExport}
-                className="w-full py-2.5 font-bold text-sm rev-btn-secondary"
-              >
-                Export
-              </button>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={handleSheetExport}
+                  className="flex-1 py-2.5 font-bold text-sm rev-btn-secondary"
+                >
+                  Export JSON
+                </button>
+                {sheetConfig.onPrint && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      window.setTimeout(() => sheetConfig.onPrint?.(), 50);
+                    }}
+                    className="flex-1 py-2.5 font-bold text-sm rev-btn-secondary"
+                  >
+                    Print / PDF
+                  </button>
+                )}
+              </div>
             </div>
 
             {/* Dynamic Seasonal Theme */}

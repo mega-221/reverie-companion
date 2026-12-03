@@ -139,13 +139,21 @@ export default function Header({
       }
     };
 
+    const handlePointerCancel = (e: PointerEvent) => {
+      const start = dragStartRef.current;
+      if (!start || e.pointerId !== start.pointerId) return;
+      dragStartRef.current = null;
+      onDragHoverSkill?.(null);
+      setDragState(null);
+    };
+
     window.addEventListener('pointermove', handlePointerMove, { passive: true });
     window.addEventListener('pointerup', handlePointerEnd);
-    window.addEventListener('pointercancel', handlePointerEnd);
+    window.addEventListener('pointercancel', handlePointerCancel);
     return () => {
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerEnd);
-      window.removeEventListener('pointercancel', handlePointerEnd);
+      window.removeEventListener('pointercancel', handlePointerCancel);
     };
   }, [findSkillTargetAtPoint, onDragHoverSkill, onDropSkillRoll, onOpenDiceRoller]);
 
@@ -322,7 +330,7 @@ export default function Header({
             <div ref={leftMeasureRef} className="w-fit max-w-full flex items-center gap-1.5 sm:gap-3 min-w-0">
               <button
                 onClick={onBack}
-                className="hover:text-white transition-colors text-xs sm:text-sm font-bold uppercase tracking-wider flex items-center gap-1 sm:gap-2 shrink-0"
+                className="h-8 sm:h-9 inline-flex items-center hover:text-white transition-colors text-xs sm:text-sm font-bold uppercase tracking-wider gap-1 sm:gap-2 shrink-0"
                 style={{ color: 'var(--rev-header-muted)' }}
               >
                 ← Back
@@ -453,7 +461,7 @@ export default function Header({
               onClick={() => setVitalsOpen(true)}
               title="Open quick vitals editor"
               aria-label="Open quick vitals"
-              className="md:hidden px-2 sm:px-3 py-1.5 rounded text-xs font-medium shadow-sm text-white shrink-0 transition-colors"
+              className="md:hidden h-8 inline-flex items-center justify-center px-2.5 sm:px-3 rounded text-xs font-medium shadow-sm text-white shrink-0 transition-colors"
               style={{ backgroundColor: 'var(--rev-header-btn)', border: '1px solid var(--rev-header-border)' }}
             >
               Vitals
@@ -463,7 +471,7 @@ export default function Header({
               type="button"
               onClick={() => setVitalsOpen(true)}
               title="Open quick vitals editor"
-              className="hidden md:flex gap-3 lg:gap-5 text-sm font-bold px-2.5 py-1.5 rounded border border-transparent hover:bg-white/10 focus:outline-none transition-colors tabular-nums"
+              className="hidden md:flex h-9 items-center gap-3 lg:gap-5 text-sm font-bold px-2.5 rounded border border-transparent hover:bg-white/10 focus:outline-none transition-colors tabular-nums"
             >
               <span title="Vigor">
                 VG:{' '}
@@ -509,7 +517,7 @@ export default function Header({
                 }}
                 title="Click to open Dice Roller, or drag onto any skill to roll it"
                 aria-label="Dice Roller"
-                className="touch-none select-none flex items-center gap-1.5 text-xs sm:text-sm font-bold px-2 sm:px-3 py-1.5 rounded border text-white hover:bg-white/10 active:scale-95 transition-all shrink-0 cursor-grab active:cursor-grabbing"
+                className="touch-none select-none h-8 sm:h-9 min-w-8 sm:min-w-0 inline-flex items-center justify-center gap-1.5 text-xs sm:text-sm font-bold px-2 sm:px-3 rounded border text-white hover:bg-white/10 active:scale-95 transition-all shrink-0 cursor-grab active:cursor-grabbing"
                 style={{ backgroundColor: 'var(--rev-header-btn)', borderColor: 'var(--rev-header-border)' }}
               >
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="w-4 h-4 shrink-0">
@@ -521,15 +529,15 @@ export default function Header({
               </button>
             )}
             {readOnly ? (
-              <span className="px-2.5 py-1.5 rounded text-xs font-bold uppercase tracking-wider bg-black/30 border border-white/20 text-white shrink-0">
+              <span className="h-8 sm:h-9 inline-flex items-center justify-center px-2.5 rounded text-xs font-bold uppercase tracking-wider bg-black/30 border border-white/20 text-white shrink-0">
                 Read-Only
               </span>
             ) : (
               <button 
                 onClick={onSave} 
                 disabled={saving} 
-                title={hasUnsavedChanges ? 'You have unsaved changes' : 'Save character'}
-                className={`px-2.5 sm:px-3.5 py-1.5 rounded text-xs sm:text-sm font-medium shadow-sm transition-colors flex items-center gap-1.5 shrink-0 ${
+                title={hasUnsavedChanges ? 'You have unsaved changes (Ctrl+S / Cmd+S)' : 'Save character (Ctrl+S / Cmd+S)'}
+                className={`h-8 sm:h-9 px-2.5 sm:px-3.5 rounded text-xs sm:text-sm font-medium shadow-sm transition-colors inline-flex items-center justify-center gap-1.5 shrink-0 ${
                   saved
                     ? 'bg-green-600 text-white'
                     : hasUnsavedChanges
@@ -551,7 +559,7 @@ export default function Header({
                 aria-label="Search rules"
                 aria-expanded={compactSearchOpen}
                 title="Search rules"
-                className="p-1.5 rounded border text-white hover:bg-white/10 transition-colors shrink-0"
+                className="h-8 sm:h-9 w-8 sm:w-9 inline-flex items-center justify-center rounded border text-white hover:bg-white/10 transition-colors shrink-0"
                 style={{ backgroundColor: 'var(--rev-header-btn)', borderColor: 'var(--rev-header-border)' }}
               >
                 <svg
@@ -575,7 +583,7 @@ export default function Header({
                 onClick={onOpenSettings}
                 aria-label="Settings"
                 title="Settings"
-                className="p-1.5 rounded border text-white hover:opacity-90 transition-colors shrink-0"
+                className="h-8 sm:h-9 w-8 sm:w-9 inline-flex items-center justify-center rounded border text-white hover:opacity-90 transition-colors shrink-0"
                 style={{ backgroundColor: 'var(--rev-header-btn)', borderColor: 'var(--rev-header-border)' }}
               >
                 <svg

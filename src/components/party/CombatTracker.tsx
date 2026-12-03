@@ -9,6 +9,7 @@ import type {
   CombatLogEntry,
   CombatStatusKey,
   CustomNpc,
+  PartyNpcVitalsSyncPayload,
   PartyVitalsSyncPayload,
 } from '../../types';
 import type { SharedCharacterEntry } from '../../PartyDetail';
@@ -16,10 +17,17 @@ import { useCompendium } from '../../CompendiumContext';
 import { useConfirm } from '../sheet/ConfirmDialog';
 import { KeywordText } from '../common/KeywordText';
 import { SpeedTagPills } from '../common/SpeedTagPills';
-import { Tooltip } from '../sheet/utils';
-import { getSpeedData, getTypeStyle } from '../sheet/utils';
+import { Tooltip, getSpeedData, getTypeStyle } from '../sheet/utils';
 import CompactVitalMeter from './CompactVitalMeter';
-import { loadNpcs } from '../../utils/npcStorage';
+import {
+  ensureNpcTrackers,
+  loadNpcs,
+  loadPartyNpcs,
+  mergeNpcLists,
+  syncLoadNpcsFromCloud,
+  syncLoadPartyNpcsFromCloud,
+  syncUpsertPartyNpcToCloud,
+} from '../../utils/npcStorage';
 import { safeCharacterData, saveAndMirrorCharacter } from '../../utils/characterSync';
 import { apMax, dpMax, strainMax, vigorMax } from '../../calc';
 import { useBodyScrollLock } from '../../hooks/useBodyScrollLock';
@@ -102,23 +110,23 @@ type AttackModalState = {
 
 function CombatRollOutcomeSummary({ resolution }: { resolution: AttackResolution }) {
   return (
-    <div className="rounded-xl border border-white/20 bg-black/40 p-4 space-y-2">
-      <h4 className="text-xs font-bold uppercase tracking-widest text-neutral-300">Attack Results</h4>
+    <div className="rounded-xl border border-white/20 bg-black/40 p-2.5 sm:p-4 space-y-1.5 sm:space-y-2">
+      <h4 className="text-[11px] sm:text-xs font-bold uppercase tracking-widest text-neutral-300">Attack Results</h4>
       {resolution.outcomes.map((outcome) => (
         <div
           key={outcome.targetId}
-          className={`rounded-lg border px-3 py-2 ${
+          className={`rounded-lg border px-2.5 py-1.5 sm:px-3 sm:py-2 ${
             outcome.hit ? 'border-emerald-700/70 bg-emerald-950/40' : 'border-red-800/60 bg-red-950/35'
           }`}
         >
-          <div className="flex items-center justify-between gap-2 text-sm font-bold">
+          <div className="flex items-center justify-between gap-2 text-xs sm:text-sm font-bold">
             <span className="text-white">{outcome.targetName} (EVA {outcome.effectiveEva})</span>
             <span className={outcome.hit ? 'text-emerald-300' : 'text-red-300'}>
               {outcome.hit ? 'HIT' : 'MISS'}
             </span>
           </div>
           {outcome.hit && (
-            <div className="mt-1 text-xs text-gray-200 tabular-nums">
+            <div className="mt-0.5 sm:mt-1 text-[11px] sm:text-xs text-gray-200 tabular-nums">
               {outcome.vigorLost} VG damage
               {outcome.tmvAbsorbed > 0 ? ` · ${outcome.tmvAbsorbed} TVG absorbed` : ''}
               {outcome.apBroken > 0 ? ` · ${outcome.apBroken} AP broken` : ''}
@@ -142,6 +150,7 @@ export default function CombatTracker({
   onBroadcastCombat,
   onSyncCharacterUpdate,
   onBroadcastVitals,
+  onBroadcastNpcVitals,
 }: {
   partyId: string;
   partyName: string;
@@ -154,6 +163,7 @@ export default function CombatTracker({
   onBroadcastCombat: (state: CombatEncounterState) => void;
   onSyncCharacterUpdate: (char: Character) => void;
   onBroadcastVitals: (payload: PartyVitalsSyncPayload) => void;
+  onBroadcastNpcVitals?: (payload: PartyNpcVitalsSyncPayload) => void;
 }) {
   const { getEntryByName, getAbilities } = useCompendium();
   const { askConfirm, confirmDialog } = useConfirm();
@@ -198,6 +208,7 @@ export default function CombatTracker({
     Record<string, 'class' | 'discipline' | 'equipment' | 'basic'>
   >({});
   const [activityPanelTab, setActivityPanelTab] = useState<'combat' | 'chat' | 'party-log'>('combat');
+  const [mobileCombatSide, setMobileCombatSide] = useState<CombatantSide>('ally');
   const [statusPickerFor, setStatusPickerFor] = useState<string | null>(null);
   const [statusKeyToAdd, setStatusKeyToAdd] = useState<CombatStatusKey>('bleeding');
   const [statusStacksInput, setStatusStacksInput] = useState<number>(1);
@@ -232,8 +243,25 @@ export default function CombatTracker({
   }, [incomingCombatSync, partyId]);
 
   useEffect(() => {
-    setSavedNpcs(loadNpcs(userId));
-  }, [userId]);
+    let cancelled = false;
+    const localPersonal = loadNpcs(userId);
+    const localParty = isLeader ? loadPartyNpcs(partyId) : [];
+    setSavedNpcs(isLeader ? mergeNpcLists(localParty, localPersonal) : localPersonal);
+
+    Promise.all([
+      syncLoadNpcsFromCloud(userId),
+      isLeader ? syncLoadPartyNpcsFromCloud(userId, partyId) : Promise.resolve({ npcs: [] as CustomNpc[] }),
+    ]).then(([personalRes, partyRes]) => {
+      if (!cancelled) {
+        setSavedNpcs(
+          isLeader ? mergeNpcLists(partyRes.npcs, personalRes.npcs) : personalRes.npcs
+        );
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [userId, partyId, isLeader]);
 
   // Keep default checked PCs updated when sharedChars first loads
   useEffect(() => {
@@ -260,8 +288,45 @@ export default function CombatTracker({
     });
   };
 
-  // Persist PC vital/AP changes to Supabase + broadcast party:vitals
+  // Persist PC or Party NPC vital/AP changes to Supabase + broadcast vitals
   const syncPcStatsToDb = async (c: Combatant, updates: { vigor?: number; tmv?: number; strain?: number; dp?: number; ap?: number }) => {
+    if (c.kind === 'npc' && c.sourceNpcId && isLeader) {
+      const partyNpc = savedNpcs.find((n) => n.id === c.sourceNpcId && n.partyId === partyId);
+      if (!partyNpc) return;
+      const ensured = ensureNpcTrackers(partyNpc);
+      const nextTrackers = {
+        vigor: updates.vigor ?? c.vigor,
+        tvg: Math.max(0, updates.tmv ?? c.tmv),
+        strain: updates.strain ?? c.strain,
+        dp: updates.dp ?? c.dp,
+        ap: updates.ap ?? c.ap,
+      };
+      const updatedAt = new Date().toISOString();
+      const updatedNpc: CustomNpc = {
+        ...ensured,
+        trackers: nextTrackers,
+        updatedAt,
+      };
+      setSavedNpcs((prev) => prev.map((n) => (n.id === updatedNpc.id ? updatedNpc : n)));
+      await syncUpsertPartyNpcToCloud(userId, partyId, updatedNpc);
+      onBroadcastNpcVitals?.({
+        npc_id: updatedNpc.id,
+        party_id: partyId,
+        name: updatedNpc.name,
+        vigor: nextTrackers.vigor,
+        tvg: nextTrackers.tvg,
+        vigorMax: updatedNpc.stats.vigorMax,
+        strain: nextTrackers.strain,
+        strainMax: Math.max(1, updatedNpc.stats.strainMax),
+        dp: nextTrackers.dp,
+        dpMax: Math.max(0, updatedNpc.stats.dpMax),
+        ap: nextTrackers.ap,
+        apMax: Math.max(0, updatedNpc.stats.apMax),
+        updated_at: updatedAt,
+      });
+      return;
+    }
+
     if (c.kind !== 'pc' || !c.sourceCharacterId) return;
     const entry = sharedChars.find((s) => s.character_id === c.sourceCharacterId);
     if (!entry?.character) return;
@@ -1025,7 +1090,7 @@ export default function CombatTracker({
                       activeCombatantId: c.id,
                     }))
                   }
-                  className={`px-2 py-1 rounded text-[10px] font-bold uppercase tracking-wider ${
+                  className={`h-6 inline-flex items-center justify-center px-2 rounded text-[10px] font-bold uppercase tracking-wider ${
                     isCurrentTurn
                       ? 'border border-emerald-500 bg-emerald-950/80 text-emerald-200'
                       : 'rev-btn-secondary'
@@ -1039,7 +1104,7 @@ export default function CombatTracker({
                 type="button"
                 onClick={() => openAttackResolver(c, quickAttackAbility)}
                 disabled={!canQuickAttack}
-                className="px-2 py-1 rounded text-[10px] font-bold uppercase tracking-wider rev-btn-primary disabled:opacity-40"
+                className="h-6 inline-flex items-center justify-center px-2 rounded text-[10px] font-bold uppercase tracking-wider rev-btn-primary disabled:opacity-40"
                 title={!canQuickAttack ? 'Select this combatant as the active actor to attack' : 'Make an attack roll'}
               >
                 Attack
@@ -1047,7 +1112,7 @@ export default function CombatTracker({
               <button
                 type="button"
                 onClick={() => toggleExpand(c.id)}
-                className="px-1.5 py-1 text-xs font-bold"
+                className="h-6 inline-flex items-center justify-center px-1.5 text-xs font-bold"
                 style={{ color: 'var(--rev-text-muted)' }}
                 aria-label={isExpanded ? 'Collapse combatant' : 'Expand combatant'}
               >
@@ -1067,13 +1132,16 @@ export default function CombatTracker({
           </div>
 
           {/* Combat Vitals & Turn Economy */}
-          <div className="space-y-2 text-[11px] tabular-nums">
-            <div className="grid grid-cols-2 sm:grid-cols-4 2xl:grid-cols-7 gap-3">
+          <div className="space-y-2.5 text-[11px] tabular-nums">
+            <div className={`grid gap-3 ${c.dpMax > 0 ? 'grid-cols-3' : 'grid-cols-2'}`}>
               <div className="flex flex-col gap-1 min-w-0">
                 <CompactVitalMeter kind="vigor" label="VG" current={c.vigor} max={c.vigorMax} temporaryVigor={c.tmv} />
               </div>
               <CompactVitalMeter kind="strain" label="SN" current={c.strain} max={c.strainMax} />
               {c.dpMax > 0 && <CompactVitalMeter kind="dp" label="DP" current={c.dp} max={c.dpMax} />}
+            </div>
+
+            <div className="grid grid-cols-4 gap-2">
               {renderCombatStat('AP', c.ap)}
               {renderCombatStat('EVA', effectiveEva)}
               {renderCombatStat('ACC', formatSignedModifier(c.acc))}
@@ -1753,9 +1821,32 @@ export default function CombatTracker({
             </div>
           </div>
 
+          <div className="xl:hidden flex items-center p-0.5 rev-inset">
+            <button
+              type="button"
+              onClick={() => setMobileCombatSide('ally')}
+              className={`flex-1 h-9 px-3 text-xs font-bold uppercase tracking-wider transition-colors flex items-center justify-center truncate ${
+                mobileCombatSide === 'ally' ? 'rev-btn-primary shadow-sm' : 'opacity-75 hover:opacity-100'
+              }`}
+              style={mobileCombatSide === 'ally' ? undefined : { color: 'var(--rev-text-secondary)' }}
+            >
+              Allies ({allies.filter((c) => !c.hasActed).length}/{allies.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setMobileCombatSide('enemy')}
+              className={`flex-1 h-9 px-3 text-xs font-bold uppercase tracking-wider transition-colors flex items-center justify-center truncate ${
+                mobileCombatSide === 'enemy' ? 'rev-btn-primary shadow-sm' : 'opacity-75 hover:opacity-100'
+              }`}
+              style={mobileCombatSide === 'enemy' ? undefined : { color: 'var(--rev-text-secondary)' }}
+            >
+              Enemies ({enemies.filter((c) => !c.hasActed).length}/{enemies.length})
+            </button>
+          </div>
+
           <div className="grid grid-cols-1 xl:grid-cols-2 gap-5 items-start">
             {/* Allies vs Enemies */}
-            <div className="space-y-3">
+            <div className={`space-y-3 ${mobileCombatSide === 'ally' ? '' : 'hidden xl:block'}`}>
               <div className="flex items-center justify-between border-b rev-divider pb-1.5">
                 <h3 className="font-spectral font-bold text-lg text-sky-300">
                 {partyName} ({allies.filter((c) => !c.hasActed).length}/{allies.length} unacted)
@@ -1770,7 +1861,7 @@ export default function CombatTracker({
               )}
             </div>
 
-            <div className="space-y-3">
+            <div className={`space-y-3 ${mobileCombatSide === 'enemy' ? '' : 'hidden xl:block'}`}>
               <div className="flex items-center justify-between border-b rev-divider pb-1.5">
                 <h3 className="font-spectral font-bold text-lg text-red-400">
                   Enemies ({enemies.filter((c) => !c.hasActed).length}/{enemies.length} unacted)
@@ -2080,7 +2171,7 @@ export default function CombatTracker({
                   <span className="text-[11px] font-bold uppercase tracking-widest" style={{ color: 'var(--rev-text-muted)' }}>
                     Targets ({attackModal.targetIds.length} selected)
                   </span>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-40 overflow-y-auto pr-1 custom-scrollbar">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 sm:max-h-40 sm:overflow-y-auto sm:pr-1 custom-scrollbar">
                     {potentialTargets.map((t) => {
                       const isSel = attackModal.targetIds.includes(t.id);
                       const effEva = getEffectiveEva(t);

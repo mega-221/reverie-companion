@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createBlankNpc, normalizeNpc } from './npcStorage';
+import { createBlankNpc, mergeNpcLists, normalizeNpc, parseNpcImportJson } from './npcStorage';
 
 describe('normalizeNpc', () => {
   it('fills missing values with safe defaults', () => {
@@ -31,5 +31,33 @@ describe('normalizeNpc', () => {
     });
 
     expect(npc.stats).toMatchObject({ acpMax: 4, reactionMax: 0, moveActionsMax: 12 });
+  });
+});
+
+describe('parseNpcImportJson', () => {
+  it('parses single or array NPC JSON payloads and assigns fresh IDs', () => {
+    const imported = parseNpcImportJson(JSON.stringify({ name: 'Ash Stalker', stats: { vigorMax: 12 } }));
+    expect(imported).toHaveLength(1);
+    expect(imported[0].name).toBe('Ash Stalker');
+    expect(imported[0].stats.vigorMax).toBe(12);
+  });
+
+  it('throws descriptive errors for invalid JSON or non-NPC payloads', () => {
+    expect(() => parseNpcImportJson('{not valid')).toThrow(/not valid JSON/i);
+    expect(() => parseNpcImportJson('[]')).toThrow(/does not contain any NPC/i);
+    expect(() => parseNpcImportJson(JSON.stringify({ foo: 'bar' }))).toThrow(/does not look like a Reverie NPC/i);
+  });
+});
+
+describe('mergeNpcLists', () => {
+  it('prefers the entry with the newer updatedAt timestamp', () => {
+    const older = normalizeNpc({ id: 'npc-1', name: 'Old Name', updatedAt: '2026-01-01T00:00:00.000Z' });
+    const newer = normalizeNpc({ id: 'npc-1', name: 'New Name', updatedAt: '2026-02-01T00:00:00.000Z' });
+    const other = normalizeNpc({ id: 'npc-2', name: 'Second', updatedAt: '2026-01-15T00:00:00.000Z' });
+
+    const merged = mergeNpcLists([older], [newer, other]);
+    expect(merged).toHaveLength(2);
+    expect(merged[0].name).toBe('New Name');
+    expect(merged[1].name).toBe('Second');
   });
 });

@@ -44,19 +44,8 @@ export default function CoreSkillsCard({ char, setLevelUpTarget, dragHoverSkill 
           const totalPenalty = injuryPenalty + burdenPenalty;
           const attrVal = baseAttrVal;
 
-          const affectingInjuries = char.data.trackers.injuries.filter(inj => 
-            inj.affectedAttributes.includes(attr.toUpperCase())
-          );
-          const penaltySources: string[] = [];
-          if (injuryPenalty > 0) {
-            penaltySources.push(`Injuries (-${injuryPenalty}): ${affectingInjuries.map(inj => `${inj.name} (-${inj.severity})`).join(', ')}`);
-          }
-          if (burdenPenalty > 0) {
-            penaltySources.push(`Overburdened (-${burdenPenalty})`);
-          }
-
           return (
-            <div key={attr} className={`sheet-panel p-3 sm:p-3.5 flex flex-col h-full min-w-0 transition-all duration-200 ${!hasOrigin ? 'opacity-50 grayscale' : ''}`}>
+            <div key={attr} className={`sheet-panel p-3 sm:p-3.5 lg:p-2.5 xl:p-3 2xl:p-3.5 flex flex-col h-full min-w-0 transition-all duration-200 ${!hasOrigin ? 'opacity-50 grayscale' : ''}`}>
               
               <div className="flex justify-between items-center gap-1 border-b border-gray-700 pb-2.5 mb-3 shrink-0 min-w-0">
                 <Tooltip text={ATTRIBUTE_DESCRIPTIONS[attr]} className="min-w-0 flex-1" noBorder noTruncate disabled={!hasOrigin}>
@@ -83,7 +72,6 @@ export default function CoreSkillsCard({ char, setLevelUpTarget, dragHoverSkill 
                   const maxSkill = getSkillMaxRank(skill, baseAttrVal, originMin, char.data);
                   const currentSkill = char.data.skills[skill] ?? 0;
                   const isSignature = getSignatureSkills(char.data).has(skill);
-                  const isFromOrigin = char.data.identity.inspirations?.includes(skill);
                   const isInspired = isSkillInspired(skill, char.data);
                   
                   const baseRank = Math.max(originMin, currentSkill);
@@ -92,87 +80,63 @@ export default function CoreSkillsCard({ char, setLevelUpTarget, dragHoverSkill 
                   const isDragHover =
                     dragHoverSkill?.kind === 'core' && dragHoverSkill?.name === skill;
 
+                  const rankOutlineClass = isSignature
+                    ? 'border-cyan-400'
+                    : isInspired
+                    ? 'border-yellow-500'
+                    : isPenalizedOrNegative
+                    ? 'border-red-900'
+                    : 'border-gray-700';
+
+                  const rankHoverClass = !hasOrigin
+                    ? 'cursor-not-allowed'
+                    : isSignature
+                    ? 'hover:border-cyan-300'
+                    : isInspired
+                    ? 'hover:border-yellow-400'
+                    : 'hover:border-red-500';
+
+                  const rankButton = (
+                    <button 
+                      onClick={() => setLevelUpTarget({ type: 'skill', key: skill })} 
+                      disabled={!hasOrigin}
+                      className={`border bg-black/40 p-0.5 xl:p-1 w-10 lg:w-7 xl:w-8 2xl:w-10 h-8 flex items-center justify-center rounded shadow-inner focus:outline-none font-bold text-base lg:text-sm xl:text-base transition-colors ${
+                        isPenalizedOrNegative ? 'rev-keep-color text-red-500' : 'text-white'
+                      } ${rankOutlineClass} ${rankHoverClass}`}
+                    >
+                      {baseRank}
+                    </button>
+                  );
+
                   return (
                     <div
                       key={skill}
                       data-roll-skill="true"
                       data-roll-skill-kind="core"
                       data-roll-skill-name={skill}
-                      className={`flex justify-between items-center text-base w-full rounded px-1.5 -mx-1.5 py-0.5 transition-all ${
+                      className={`flex justify-between items-center text-base lg:text-xs xl:text-sm 2xl:text-base rounded px-1 -mx-1 py-0.5 transition-all ${
                         isDragHover
                           ? 'ring-2 ring-emerald-400 bg-emerald-500/20 shadow-[0_0_16px_rgba(16,185,129,0.35)]'
                           : ''
                       }`}
                     >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <Tooltip text={CORE_SKILL_DESCRIPTIONS[skill]} className="w-fit" noBorder disabled={!hasOrigin}>
-                          <span className="font-medium text-gray-200 truncate">{skill}</span>
+                      <div className="flex items-center gap-1 xl:gap-1.5 min-w-0">
+                        <Tooltip text={CORE_SKILL_DESCRIPTIONS[skill]} className="w-fit max-w-full min-w-0" noBorder disabled={!hasOrigin}>
+                          <span className="block font-medium text-gray-200 truncate">{skill}</span>
                         </Tooltip>
                         
-                        {isInspired && (
-                          <Tooltip
-                            text={
-                              isSignature && isFromOrigin
-                                ? `Signature Skill & Inspiration (${char.data.identity.origin})`
-                                : isSignature
-                                ? 'Signature Skill: Inspired (-1 XP cost) & Max Rank 8 regardless of attribute'
-                                : `Inspiration: ${char.data.identity.origin}`
-                            }
-                            noBorder
-                            className="w-fit shrink-0"
-                            disabled={!hasOrigin}
-                          >
-                            <span className={`rev-keep-color rev-skill-star ${isSignature ? 'text-cyan-400' : 'text-yellow-500'} text-sm cursor-help`}>★</span>
-                          </Tooltip>
-                        )}
-                        {originMin > 0 && <Tooltip text={`Minimum bound: ${originMin} (from Origin)`} noBorder className="w-fit shrink-0" disabled={!hasOrigin}><span className="text-gray-500 text-xs cursor-help">🔒</span></Tooltip>}
+                        {originMin > 0 && <span className="text-gray-500 text-[11px] xl:text-xs shrink-0" aria-label={`Minimum rank ${originMin}`}>🔒</span>}
                         {skill === 'Stealth' && hasStealthDisadvantage && (
-                          <Tooltip
-                            text={`Disadvantage on Stealth checks while wearing ${armourInfo?.category} Armour (${armourInfo?.name}).`}
-                            noBorder
-                            className="w-fit shrink-0"
-                            disabled={!hasOrigin}
-                          >
-                            <span className="rev-keep-color rev-dark-card text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-amber-950/70 border border-amber-700/80 text-amber-300 cursor-help">
-                              DIS
-                            </span>
-                          </Tooltip>
+                          <span className="rev-keep-color rev-dark-card text-[8px] xl:text-[9px] font-bold uppercase tracking-wider px-1 xl:px-1.5 py-0.5 rounded bg-amber-950/70 border border-amber-700/80 text-amber-300 shrink-0">
+                            DIS
+                          </span>
                         )}
                       </div>
                       
-                      <div className="flex items-center gap-2 shrink-0 ml-2">
-                        <span className="text-gray-500 font-bold text-sm">+</span>
-                        
-                        {totalPenalty > 0 ? (
-                          <Tooltip 
-                            text={`Rank: ${baseRank} • Roll penalty: -${totalPenalty}\n${penaltySources.join('\n')}`} 
-                            noBorder 
-                            className="w-fit"
-                            disabled={!hasOrigin}
-                          >
-                            <button 
-                              onClick={() => setLevelUpTarget({ type: 'skill', key: skill })} 
-                              disabled={!hasOrigin}
-                              className={`rev-keep-color border bg-black/40 p-1 w-10 h-8 flex items-center justify-center rounded shadow-inner focus:outline-none font-bold text-base text-red-500 border-red-900 transition-colors ${hasOrigin ? 'hover:border-red-500' : 'cursor-not-allowed'}`}
-                            >
-                              {baseRank}
-                            </button>
-                          </Tooltip>
-                        ) : (
-                          <button 
-                            onClick={() => setLevelUpTarget({ type: 'skill', key: skill })} 
-                            disabled={!hasOrigin}
-                            className={`border bg-black/40 p-1 w-10 h-8 flex items-center justify-center rounded shadow-inner focus:outline-none font-bold text-base transition-colors ${
-                              isPenalizedOrNegative
-                                ? 'rev-keep-color text-red-500 border-red-900'
-                                : 'text-white border-gray-700'
-                            } ${hasOrigin ? 'hover:border-red-500' : 'cursor-not-allowed'}`}
-                          >
-                            {baseRank}
-                          </button>
-                        )}
-                        
-                        <span className="text-gray-500 text-xs font-bold w-5 text-right">/ {maxSkill}</span>
+                      <div className="flex items-center gap-0.5 xl:gap-1 2xl:gap-1.5 shrink-0 ml-1 xl:ml-1.5">
+                        <span className="text-gray-500 font-bold text-xs 2xl:text-sm">+</span>
+                        {rankButton}
+                        <span className="text-gray-500 text-[11px] 2xl:text-xs font-bold whitespace-nowrap w-5 lg:w-auto 2xl:w-5 text-right">/ {maxSkill}</span>
                       </div>
                     </div>
                   );

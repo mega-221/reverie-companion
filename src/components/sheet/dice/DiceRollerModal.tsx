@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { Character } from '../../../types';
 import { useCompendium } from '../../../CompendiumContext';
@@ -21,7 +21,6 @@ import {
   buildDeathSaveRollSession,
   buildDestinyRollSession,
   buildSkillRollSession,
-  CORE_SKILLS,
   createRollSession,
   getEffectiveSkillModifier,
   type ActiveRollSession,
@@ -47,7 +46,14 @@ export default function DiceRollerModal({
   useBodyScrollLock(isOpen);
 
   const { getEntryByName } = useCompendium();
+  const backdropPointerDownRef = useRef(false);
   const [activeTab, setActiveTab] = useState<RollerTab>('skills');
+
+  useEffect(() => {
+    if (!isOpen) {
+      backdropPointerDownRef.current = false;
+    }
+  }, [isOpen]);
 
   // Shared Skill Check options
   const [skillUseCl, setSkillUseCl] = useState(true);
@@ -59,12 +65,6 @@ export default function DiceRollerModal({
   const [combatMod, setCombatMod] = useState(0);
   const [combatUseEva, setCombatUseEva] = useState(true);
   const [combatEva, setCombatEva] = useState(10);
-
-  // Contested Roll options
-  const [contestedSkill, setContestedSkill] = useState('Stealth');
-  const [contestedSide, setContestedSide] = useState<'active' | 'passive'>('active');
-  const [contestedUseTarget, setContestedUseTarget] = useState(false);
-  const [contestedTarget, setContestedTarget] = useState(12);
 
   // Conviction Check options
   const namedConvictions = char.data.convictions.filter((c) => c.name?.trim());
@@ -102,14 +102,6 @@ export default function DiceRollerModal({
   const unlearnedSpecialNames = Object.keys(SPECIAL_SKILL_ATTRIBUTES).filter(
     (name) => !learnedSpecialNames.has(name)
   );
-
-  const allSkillOptions = [
-    ...CORE_SKILLS.map((name) => ({ name, kind: 'core' as const })),
-    ...Object.keys(SPECIAL_SKILL_ATTRIBUTES).map((name) => ({
-      name,
-      kind: 'special' as const,
-    })),
-  ];
 
   const handleCustomRoll = () => {
     const diceSizes: DieSize[] = Array.from({ length: customCount }, () => customDie);
@@ -149,7 +141,16 @@ export default function DiceRollerModal({
       role="dialog"
       aria-modal="true"
       aria-label="Dice Roller"
-      onClick={onClose}
+      onPointerDown={(e) => {
+        backdropPointerDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        const startedOnBackdrop = backdropPointerDownRef.current;
+        backdropPointerDownRef.current = false;
+        if (e.target === e.currentTarget && startedOnBackdrop) {
+          onClose();
+        }
+      }}
     >
       <div
         className="sheet-modal w-full max-w-2xl max-h-[90dvh] flex flex-col overflow-hidden animate-in zoom-in-95 duration-150 shadow-2xl"
@@ -631,91 +632,6 @@ export default function DiceRollerModal({
                       </button>
                     ))}
                   </div>
-                </div>
-              </div>
-
-              {/* Contested Roll */}
-              <div className="rev-inset p-4 space-y-3">
-                <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div>
-                    <h3 className="font-bold text-base" style={{ color: 'var(--rev-text-bright)' }}>
-                      Contested Roll
-                    </h3>
-                    <p className="text-xs" style={{ color: 'var(--rev-text-muted)' }}>
-                      Active side must score strictly higher; Passive side wins ties.
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const opt = allSkillOptions.find((o) => o.name === contestedSkill);
-                      launch(
-                        buildSkillRollSession({
-                          char,
-                          skillName: contestedSkill,
-                          kind: opt?.kind || 'core',
-                          getEntryByName,
-                          advantageMode,
-                          isContested: true,
-                          contestedSide,
-                          targetValue: contestedUseTarget ? contestedTarget : undefined,
-                        })
-                      );
-                    }}
-                    className="rev-btn-primary min-h-[40px] px-4 py-2 text-xs font-bold uppercase tracking-wider shrink-0"
-                  >
-                    Roll Contested
-                  </button>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <select
-                    value={contestedSkill}
-                    onChange={(e) => setContestedSkill(e.target.value)}
-                    className="rev-input px-3 py-1.5 text-xs font-semibold flex-1 min-w-[150px]"
-                  >
-                    {allSkillOptions.map((opt) => (
-                      <option key={opt.name} value={opt.name}>
-                        {opt.name} ({opt.kind === 'core' ? 'Core' : 'Special'})
-                      </option>
-                    ))}
-                  </select>
-
-                  <div className="flex items-center gap-1">
-                    {(['active', 'passive'] as const).map((side) => (
-                      <button
-                        key={side}
-                        type="button"
-                        onClick={() => setContestedSide(side)}
-                        className={`px-2.5 py-1 text-xs font-bold uppercase rounded border ${
-                          contestedSide === side ? 'rev-btn-primary' : 'rev-btn-secondary'
-                        }`}
-                      >
-                        {side}
-                      </button>
-                    ))}
-                  </div>
-
-                  <label className="flex items-center gap-1.5 text-xs font-semibold cursor-pointer" style={{ color: 'var(--rev-text-secondary)' }}>
-                    <input
-                      type="checkbox"
-                      checked={contestedUseTarget}
-                      onChange={(e) => setContestedUseTarget(e.target.checked)}
-                      className="w-4 h-4 rounded"
-                      style={{ accentColor: 'var(--rev-accent)' }}
-                    />
-                    vs Score:
-                  </label>
-                  {contestedUseTarget && (
-                    <input
-                      type="number"
-                      min={1}
-                      max={35}
-                      value={contestedTarget}
-                      onChange={(e) => setContestedTarget(parseInt(e.target.value, 10) || 12)}
-                      className="rev-input w-16 px-2 py-1 text-xs font-bold text-center tabular-nums"
-                    />
-                  )}
                 </div>
               </div>
 

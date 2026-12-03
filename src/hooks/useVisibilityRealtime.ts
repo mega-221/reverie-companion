@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useRef } from 'react';
 import type { RealtimeChannel } from '@supabase/supabase-js';
 import { supabase } from '../supabase';
+import {
+  emitLocalRealtime,
+  notifyRealtimeChannelReleased,
+  subscribeLocalRealtime,
+} from '../utils/localRealtimeBus';
 
 export type PostgresChangeConfig = {
   event: 'INSERT' | 'UPDATE' | 'DELETE' | '*';
@@ -67,9 +72,11 @@ async function sendViaTransientSubscribe(
 export async function sendEphemeralBroadcast(
   channelName: string,
   event: string,
-  payload: Record<string, unknown>
+  payload: Record<string, unknown>,
+  localSenderToken?: symbol
 ): Promise<void> {
   if (!channelName) return;
+  emitLocalRealtime(channelName, event, payload, localSenderToken);
   const topic = `realtime:${channelName}`;
   const existing = supabase.getChannels().find(c => c.topic === topic);
 
@@ -132,6 +139,7 @@ export function useVisibilityRealtime({
   const wasHiddenRef = useRef(false);
   const pendingOutboundRef = useRef<QueuedBroadcast[]>([]);
   const retryTimerRef = useRef<number | null>(null);
+  const localSenderTokenRef = useRef<symbol>(Symbol('vis-realtime'));
 
   const optionsRef = useRef({
     broadcastHandlers,
@@ -162,11 +170,14 @@ export function useVisibilityRealtime({
     pendingOutboundRef.current = [];
     if (ch) {
       supabase.removeChannel(ch);
+      if (channelName) {
+        notifyRealtimeChannelReleased(channelName);
+      }
     }
     if (supabase.getChannels().length === 0) {
       supabase.realtime.disconnect();
     }
-  }, [clearRetryTimer]);
+  }, [clearRetryTimer, channelName]);
 
   const setupChannel = useCallback(() => {
     if (!enabled || !channelName) return;
@@ -254,6 +265,11 @@ export function useVisibilityRealtime({
       setupChannel();
     }
 
+    const unsubLocal = subscribeLocalRealtime(channelName, (event, payload, senderToken) => {
+      if (senderToken === localSenderTokenRef.current) return;
+      optionsRef.current.broadcastHandlers?.[event]?.(payload);
+    });
+
     const handleVisibilityChange = () => {
       if (document.hidden) {
         wasHiddenRef.current = true;
@@ -278,6 +294,7 @@ export function useVisibilityRealtime({
     window.addEventListener('pagehide', handlePageHide);
 
     return () => {
+      unsubLocal();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('pagehide', handlePageHide);
       optionsRef.current.onBeforeHide?.();
@@ -287,6 +304,10 @@ export function useVisibilityRealtime({
 
   const broadcast = useCallback(
     (event: string, payload: Record<string, unknown>) => {
+      if (channelName) {
+        emitLocalRealtime(channelName, event, payload, localSenderTokenRef.current);
+      }
+
       const ch = channelRef.current;
       if (ch && subscribedRef.current) {
         ch.send({
@@ -310,7 +331,7 @@ export function useVisibilityRealtime({
       }
 
       if (channelName) {
-        sendEphemeralBroadcast(channelName, event, payload);
+        sendEphemeralBroadcast(channelName, event, payload, localSenderTokenRef.current);
       }
     },
     [channelName]

@@ -21,8 +21,14 @@ import {
   duplicateNpc,
   loadNpcs,
   normalizeNpc,
+  parseNpcImportJson,
   saveNpcs,
+  syncBatchUpsertNpcsToCloud,
+  syncDeleteNpcFromCloud,
+  syncLoadNpcsFromCloud,
+  syncUpsertNpcToCloud,
   upsertNpc,
+  type NpcCloudSyncStatus,
 } from '../../utils/npcStorage';
 import { useBodyScrollLock } from '../../hooks/useBodyScrollLock';
 import { useEscapeKey } from '../../hooks/useEscapeKey';
@@ -36,6 +42,10 @@ export default function NpcCreator({ userId }: { userId: string }) {
   const [draft, setDraft] = useState<CustomNpc | null>(() => loadNpcs(userId)[0] ?? null);
   const [searchTerm, setSearchTerm] = useState('');
   const [savedNotice, setSavedNotice] = useState(false);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [importNotice, setImportNotice] = useState<string | null>(null);
+  const [syncStatus, setSyncStatus] = useState<NpcCloudSyncStatus>('local-only');
+  const [syncError, setSyncError] = useState<string | null>(null);
 
   // Pickers / Modals
   const [abilityPickerOpen, setAbilityPickerOpen] = useState(false);
@@ -52,10 +62,36 @@ export default function NpcCreator({ userId }: { userId: string }) {
   useEscapeKey(itemPickerOpen, () => setItemPickerOpen(false));
 
   useEffect(() => {
+    let cancelled = false;
     const loaded = loadNpcs(userId);
     setNpcs(loaded);
     setSelectedId(loaded[0]?.id ?? null);
     setDraft(loaded[0] ?? null);
+    setImportError(null);
+    setImportNotice(null);
+
+    syncLoadNpcsFromCloud(userId).then((res) => {
+      if (cancelled) return;
+      setSyncStatus(res.status);
+      setSyncError(res.error || null);
+      if (res.npcs.length > 0 || loaded.length === 0) {
+        setNpcs(res.npcs);
+        setSelectedId((prev) => {
+          if (prev && res.npcs.some((n) => n.id === prev)) return prev;
+          return res.npcs[0]?.id ?? null;
+        });
+        setDraft((prev) => {
+          if (prev && res.npcs.some((n) => n.id === prev.id)) {
+            return prev;
+          }
+          return res.npcs[0] ?? null;
+        });
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
   }, [userId]);
 
   const selectNpc = (npc: CustomNpc) => {
@@ -65,21 +101,30 @@ export default function NpcCreator({ userId }: { userId: string }) {
     setShowNarrativeSection((npc.convictions?.length || 0) > 0 || (npc.failings?.length || 0) > 0);
   };
 
+  const syncNpcInBackground = async (npc: CustomNpc) => {
+    const res = await syncUpsertNpcToCloud(userId, npc);
+    setSyncStatus(res.status);
+    setSyncError(res.error || null);
+  };
+
   const handleCreateNew = () => {
     const fresh = createBlankNpc();
     const nextList = upsertNpc(userId, fresh);
     setNpcs(nextList);
     selectNpc(fresh);
+    void syncNpcInBackground(fresh);
   };
 
   const handleSaveDraft = (nextDraft?: CustomNpc) => {
     const target = nextDraft || draft;
     if (!target) return;
-    const nextList = upsertNpc(userId, target);
+    const savedTarget = normalizeNpc({ ...target, updatedAt: new Date().toISOString() });
+    const nextList = upsertNpc(userId, savedTarget);
     setNpcs(nextList);
-    setSelectedId(target.id);
+    setSelectedId(savedTarget.id);
     setSavedNotice(true);
     window.setTimeout(() => setSavedNotice(false), 1400);
+    void syncNpcInBackground(savedTarget);
   };
 
   const updateDraft = (updater: (prev: CustomNpc) => CustomNpc, immediateSave = false) => {
@@ -87,8 +132,10 @@ export default function NpcCreator({ userId }: { userId: string }) {
       if (!prev) return prev;
       const next = updater(prev);
       if (immediateSave) {
-        const nextList = upsertNpc(userId, next);
+        const savedNext = normalizeNpc({ ...next, updatedAt: new Date().toISOString() });
+        const nextList = upsertNpc(userId, savedNext);
         setNpcs(nextList);
+        void syncNpcInBackground(savedNext);
       }
       return next;
     });
@@ -109,12 +156,18 @@ export default function NpcCreator({ userId }: { userId: string }) {
       setSelectedId(nextSel?.id ?? null);
       setDraft(nextSel ? normalizeNpc(nextSel) : null);
     }
+    const res = await syncDeleteNpcFromCloud(userId, id);
+    setSyncStatus(res.status);
+    setSyncError(res.error || null);
   };
 
   const handleDuplicate = (id: string) => {
     const { list, copy } = duplicateNpc(userId, id);
     setNpcs(list);
-    if (copy) selectNpc(copy);
+    if (copy) {
+      selectNpc(copy);
+      void syncNpcInBackground(copy);
+    }
   };
 
   const handleExportJson = () => {
@@ -131,22 +184,25 @@ export default function NpcCreator({ userId }: { userId: string }) {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    setImportError(null);
+    setImportNotice(null);
     try {
       const text = await file.text();
-      const parsed = JSON.parse(text);
-      const arr = Array.isArray(parsed) ? parsed : [parsed];
-      const normalized = arr.map((item) =>
-        normalizeNpc({
-          ...item,
-          id: typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `npc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        })
-      );
-      const merged = [...normalized, ...npcs];
-      saveNpcs(userId, merged);
+      const imported = parseNpcImportJson(text);
+      const merged = [...imported, ...npcs];
+      const saveResult = saveNpcs(userId, merged);
+      if (!saveResult.ok) {
+        throw new Error(saveResult.error || 'Could not save imported NPCs.');
+      }
       setNpcs(merged);
-      if (normalized[0]) selectNpc(normalized[0]);
-    } catch {
-      // ignore invalid json
+      if (imported[0]) selectNpc(imported[0]);
+      setImportNotice(`Imported ${imported.length} creature${imported.length === 1 ? '' : 's'}.`);
+
+      const cloudRes = await syncBatchUpsertNpcsToCloud(userId, imported);
+      setSyncStatus(cloudRes.status);
+      setSyncError(cloudRes.error || null);
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : 'Failed to import NPC JSON file.');
     }
   };
 
@@ -290,11 +346,11 @@ export default function NpcCreator({ userId }: { userId: string }) {
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto shrink-0">
           <button
             type="button"
             onClick={() => importInputRef.current?.click()}
-            className="rev-btn-secondary px-3 py-2 text-xs font-bold"
+            className="h-9 sm:h-10 inline-flex items-center justify-center rev-btn-secondary px-3 text-xs font-bold whitespace-nowrap"
           >
             Import JSON
           </button>
@@ -302,7 +358,7 @@ export default function NpcCreator({ userId }: { userId: string }) {
             <button
               type="button"
               onClick={handleExportJson}
-              className="rev-btn-secondary px-3 py-2 text-xs font-bold"
+              className="h-9 sm:h-10 inline-flex items-center justify-center rev-btn-secondary px-3 text-xs font-bold whitespace-nowrap"
             >
               Export JSON
             </button>
@@ -310,12 +366,57 @@ export default function NpcCreator({ userId }: { userId: string }) {
           <button
             type="button"
             onClick={handleCreateNew}
-            className="rev-btn-primary px-4 py-2 font-bold text-sm shadow-sm"
+            className="h-9 sm:h-10 inline-flex items-center justify-center rev-btn-primary px-4 font-bold text-xs sm:text-sm shadow-sm whitespace-nowrap"
           >
             + New Creature
           </button>
         </div>
       </div>
+
+      {importError && (
+        <div className="sheet-panel-red text-sm p-3 mb-4 flex items-center justify-between gap-3" role="alert" style={{ color: 'var(--rev-accent-text)' }}>
+          <span>Import failed: {importError}</span>
+          <button type="button" onClick={() => setImportError(null)} className="text-xs font-bold underline shrink-0">
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {importNotice && (
+        <div className="sheet-panel p-3 mb-4 text-sm flex items-center justify-between gap-3" role="status" style={{ color: 'var(--rev-text-secondary)' }}>
+          <span>{importNotice}</span>
+          <button type="button" onClick={() => setImportNotice(null)} className="text-xs font-bold underline shrink-0">
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {syncStatus === 'error' && syncError && (
+        <div className="sheet-panel-red text-xs p-3 mb-4 flex items-center justify-between gap-3" role="alert" style={{ color: 'var(--rev-accent-text)' }}>
+          <span>Cloud NPC sync failed (changes saved locally): {syncError}</span>
+          <button
+            type="button"
+            onClick={() => {
+              syncLoadNpcsFromCloud(userId).then((res) => {
+                setSyncStatus(res.status);
+                setSyncError(res.error || null);
+                setNpcs(res.npcs);
+              });
+            }}
+            className="px-2.5 py-1 rev-btn-primary text-xs font-bold shrink-0"
+          >
+            Retry Sync
+          </button>
+        </div>
+      )}
+
+      {syncStatus === 'local-only' && (
+        <div className="rev-inset text-xs px-3 py-2 mb-4 flex flex-wrap items-center justify-between gap-2" style={{ color: 'var(--rev-text-muted)' }}>
+          <span>
+            NPCs are stored in this browser&apos;s local storage. Use <strong>Export JSON</strong> to back them up or move between devices.
+          </span>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Left Library Column */}

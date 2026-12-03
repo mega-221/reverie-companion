@@ -44,6 +44,7 @@ import NarrativeSection from './components/sheet/NarrativeSection';
 import ProgressionSection from './components/sheet/ProgressionSection';
 import Footer from './components/sheet/Footer';
 import SettingsModal from './components/SettingsModal';
+import PrintCharacterSheet from './components/sheet/PrintCharacterSheet';
 import PartyNotificationPopup from './components/party/PartyNotificationPopup';
 import PartyDateTransitionPopup, { type PartyDateTransition } from './components/party/PartyDateTransitionPopup';
 import { normalizeCalendarDate } from './reverieCalendar';
@@ -83,6 +84,7 @@ export default function CharacterSheet({
   partyId,
   readOnly = false,
   initialCharacter,
+  registerNavigationGuard,
 }: {
   id: string;
   onBack: () => void;
@@ -94,6 +96,7 @@ export default function CharacterSheet({
   partyId?: string;
   readOnly?: boolean;
   initialCharacter?: Character;
+  registerNavigationGuard?: (guard: ((proceed: () => void) => boolean) | null) => void;
 }) {
   const { getAbilities, getEntryByName, loading: compendiumLoading } = useCompendium();
   const { setOverrideThemeId } = useTheme();
@@ -107,10 +110,12 @@ export default function CharacterSheet({
 
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
   const [pendingNavigation, setPendingNavigation] = useState<
     | { type: 'back' }
     | { type: 'rules'; chapterId: string; sectionId: string }
+    | { type: 'custom'; proceed: () => void }
     | null
   >(null);
   const [activeTab, setActiveTab] = useState<Tab>('gameplay');
@@ -339,6 +344,7 @@ export default function CharacterSheet({
   const persistCharacterToDb = useCallback(async (target: Character): Promise<boolean> => {
     if (!target || effectiveReadOnlyRef.current) return false;
     setSaving(true);
+    setSaveError(null);
     const { error } = await saveAndMirrorCharacter({
       characterId: target.id,
       name: target.name,
@@ -348,8 +354,11 @@ export default function CharacterSheet({
     if (!error) {
       dirtyRef.current = false;
       setHasUnsavedChanges(false);
+      setSaveError(null);
       setSaved(true);
       window.setTimeout(() => setSaved(false), 2000);
+    } else {
+      setSaveError(error.message || 'Failed to save changes to the database.');
     }
 
     setSaving(false);
@@ -649,6 +658,37 @@ export default function CharacterSheet({
     window.addEventListener('beforeunload', onBeforeUnload);
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
   }, [hasUnsavedChanges]);
+
+  useEffect(() => {
+    if (!registerNavigationGuard) return;
+    registerNavigationGuard((proceed) => {
+      if (!effectiveReadOnlyRef.current && dirtyRef.current) {
+        setPendingNavigation({ type: 'custom', proceed });
+        return false;
+      }
+      return true;
+    });
+    return () => {
+      registerNavigationGuard(null);
+    };
+  }, [registerNavigationGuard]);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        if (!effectiveReadOnlyRef.current && charRef.current) {
+          if (debounceSaveTimerRef.current !== null) {
+            window.clearTimeout(debounceSaveTimerRef.current);
+            debounceSaveTimerRef.current = null;
+          }
+          void persistCharacterToDb(charRef.current);
+        }
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [persistCharacterToDb]);
 
   const dynamicSheetThemeId = char?.data?.dynamicTheme
     ? resolveDynamicConvictionThemeId(char.data.convictions)
@@ -1174,25 +1214,57 @@ export default function CharacterSheet({
         </div>
       )}
 
-      <Header
-        char={char}
-        onBack={handleRequestBack}
-        onSave={save}
-        saving={saving}
-        saved={saved}
-        hasUnsavedChanges={hasUnsavedChanges}
-        updateTracker={updateTracker}
-        showPulse={pulseState !== 'none'}
-        readOnly={effectiveReadOnly}
-        onOpenSettings={() => setIsSheetSettingsOpen(true)}
-        onOpenInRules={onNavigateToRules ? handleRequestOpenRules : undefined}
-        onOpenDiceRoller={() => setIsDiceRollerOpen(true)}
-        onDragHoverSkill={setDragHoverSkill}
-        onDropSkillRoll={handleDropSkillRoll}
-      />
+      <PrintCharacterSheet char={char} />
 
-      <div className={`min-h-screen rev-canvas rev-sheet-root pb-20 font-sans transition-all duration-1000 ${showFilter ? 'grayscale-[60%] contrast-[1.1]' : ''}`}>
-        <main className="w-full px-4 sm:px-6 pt-6 relative z-10">
+      <div className="rev-print-hide">
+        <Header
+          char={char}
+          onBack={handleRequestBack}
+          onSave={save}
+          saving={saving}
+          saved={saved}
+          hasUnsavedChanges={hasUnsavedChanges}
+          updateTracker={updateTracker}
+          showPulse={pulseState !== 'none'}
+          readOnly={effectiveReadOnly}
+          onOpenSettings={() => setIsSheetSettingsOpen(true)}
+          onOpenInRules={onNavigateToRules ? handleRequestOpenRules : undefined}
+          onOpenDiceRoller={() => setIsDiceRollerOpen(true)}
+          onDragHoverSkill={setDragHoverSkill}
+          onDropSkillRoll={handleDropSkillRoll}
+        />
+
+        {saveError && (
+          <div className="w-full px-4 sm:px-6 pt-3 rev-canvas">
+            <div
+              role="alert"
+              className="sheet-panel-red p-3 text-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+              style={{ color: 'var(--rev-accent-text)' }}
+            >
+              <span>Save failed: {saveError}</span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void save()}
+                  className="px-3 py-1 rev-btn-primary text-xs font-bold disabled:opacity-50"
+                >
+                  {saving ? 'Retrying...' : 'Retry Save'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSaveError(null)}
+                  className="px-2.5 py-1 rev-btn-secondary text-xs font-bold"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        <div className={`min-h-screen rev-canvas rev-sheet-root pb-20 font-sans transition-all duration-1000 ${showFilter ? 'grayscale-[60%] contrast-[1.1]' : ''}`}>
+          <main className="w-full px-4 sm:px-6 pt-6 relative z-10">
           {activeTab === 'gameplay' && (
             <GameplaySection
               char={char}
@@ -1354,6 +1426,7 @@ export default function CharacterSheet({
             char,
             ownerId: char.user_id,
             isOwner,
+            onPrint: () => window.print(),
             onExport: () => {
               const currentCharacter = charRef.current;
               if (!currentCharacter) throw new Error('Character data is not loaded.');
@@ -1458,6 +1531,7 @@ export default function CharacterSheet({
       </Suspense>
 
       <Footer activeTab={activeTab} setActiveTab={setActiveTab} showFilter={showFilter} />
+      </div>
 
       {pendingNavigation && createPortal(
         (() => {
@@ -1467,6 +1541,8 @@ export default function CharacterSheet({
             setPendingNavigation(null);
             if (nav.type === 'rules') {
               onNavigateToRules?.(nav.chapterId, nav.sectionId);
+            } else if (nav.type === 'custom') {
+              nav.proceed();
             } else {
               onBack();
             }

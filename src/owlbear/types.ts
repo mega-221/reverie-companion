@@ -1,0 +1,60 @@
+import type { Character, CustomNpc } from '../types';
+
+export type VitalsBarPosition = 'bottom' | 'top';
+export type TokenEntityKind = 'character' | 'npc';
+
+export type TokenCharacterLink = {
+  characterId: string;
+  characterName: string;
+  entityKind: TokenEntityKind;
+  partyId?: string;
+  showVitals: boolean;
+  showAp: boolean;
+  position: VitalsBarPosition;
+  updatedAt: string;
+};
+
+export type VitalKind = 'vigor' | 'strain' | 'dp' | 'ap';
+
+export type VitalBarAttachmentMeta = {
+  tokenId: string;
+  part: 'backdrop' | 'unfilled' | 'fill' | 'label' | 'value' | 'ap_badge' | 'ap_text';
+  vitalKey?: VitalKind;
+  fillColor?: string;
+  signature?: string;
+};
+
+export type ObrVitalsSnapshot = {
+  characterId: string;
+  entityKind: TokenEntityKind;
+  name: string;
+  vigor: number;
+  tvg: number;
+  vigorMax: number;
+  strain: number;
+  strainMax: number;
+  dp: number;
+  dpMax: number;
+  ap: number;
+  apMax: number;
+  updatedAt: string;
+};
+
+export type AssignableEntityEntry = {
+  id: string;
+  entityKind: TokenEntityKind;
+  name: string;
+  subtitle: string;
+  badge: string;
+  partyId?: string;
+  canEdit: boolean;
+  character?: Character;
+  npc?: CustomNpc;
+};
+
+export type LinkedTokenInfo = {
+  tokenId: string;
+  tokenName: string;
+  tokenImageUrl?: string;
+  link: TokenCharacterLink;
+};

@@ -38,6 +38,7 @@ export type SharedCharacterEntry = {
 const PartyCalendar = lazy(() => import('./components/party/PartyCalendar'));
 const PartyChat = lazy(() => import('./components/party/PartyChat'));
 const CombatTracker = lazy(() => import('./components/party/CombatTracker'));
+const PartyNpcStorage = lazy(() => import('./components/party/PartyNpcStorage'));
 
 export default function PartyDetail({
   partyId,
@@ -80,9 +81,10 @@ export default function PartyDetail({
   const [notificationQueue, setNotificationQueue] = useState<PartyNotificationPayload[]>([]);
   const [dateTransition, setDateTransition] = useState<PartyDateTransition | null>(null);
   const [crisisChar, setCrisisChar] = useState<Character | null>(null);
-  const [partyView, setPartyView] = useState<'overview' | 'combat'>('overview');
+  const [partyView, setPartyView] = useState<'overview' | 'combat' | 'npcs'>('overview');
   const [partyChatTab, setPartyChatTab] = useState<'chat' | 'log'>('chat');
   const [incomingCombatSync, setIncomingCombatSync] = useState<CombatEncounterState | null>(null);
+  const [partyLinkCopied, setPartyLinkCopied] = useState(false);
 
   useBodyScrollLock(isEditPartyOpen || isInviteOpen || isShareOpen);
 
@@ -911,11 +913,11 @@ export default function PartyDetail({
               : 'flex flex-wrap items-center'
           }`}
         >
-          <div className={`flex items-center p-0.5 rev-inset shrink-0 ${isLeader ? 'col-span-2 sm:col-span-1' : 'w-full sm:w-auto'}`}>
+          <div className={`h-9 sm:h-10 flex items-stretch p-0.5 rev-inset shrink-0 ${isLeader ? 'col-span-2 sm:col-span-1' : 'w-full sm:w-auto'}`}>
             <button
               type="button"
               onClick={() => setPartyView('overview')}
-              className={`flex-1 sm:flex-none px-3 py-1.5 text-xs font-bold uppercase tracking-wider transition-colors ${
+              className={`flex-1 sm:flex-none h-full inline-flex items-center justify-center px-3 text-xs font-bold uppercase tracking-wider transition-colors ${
                 partyView === 'overview' ? 'rev-btn-primary shadow-sm' : 'opacity-75 hover:opacity-100'
               }`}
               style={partyView === 'overview' ? undefined : { color: 'var(--rev-text-secondary)' }}
@@ -928,18 +930,48 @@ export default function PartyDetail({
                 setPartyChatTab('chat');
                 setPartyView('combat');
               }}
-              className={`flex-1 sm:flex-none px-3 py-1.5 text-xs font-bold uppercase tracking-wider transition-colors ${
+              className={`flex-1 sm:flex-none h-full inline-flex items-center justify-center px-3 text-xs font-bold uppercase tracking-wider transition-colors ${
                 partyView === 'combat' ? 'rev-btn-primary shadow-sm' : 'opacity-75 hover:opacity-100'
               }`}
               style={partyView === 'combat' ? undefined : { color: 'var(--rev-text-secondary)' }}
             >
               Combat Tracker
             </button>
+            {isLeader && (
+              <button
+                type="button"
+                onClick={() => setPartyView('npcs')}
+                className={`flex-1 sm:flex-none h-full inline-flex items-center justify-center px-3 text-xs font-bold uppercase tracking-wider transition-colors ${
+                  partyView === 'npcs' ? 'rev-btn-primary shadow-sm' : 'opacity-75 hover:opacity-100'
+                }`}
+                style={partyView === 'npcs' ? undefined : { color: 'var(--rev-text-secondary)' }}
+              >
+                NPC Storage
+              </button>
+            )}
           </div>
 
           <button
+            type="button"
+            onClick={async () => {
+              const url = `${window.location.origin}/?tab=parties&party=${encodeURIComponent(partyId)}`;
+              try {
+                await navigator.clipboard.writeText(url);
+                setPartyLinkCopied(true);
+                window.setTimeout(() => setPartyLinkCopied(false), 2000);
+              } catch {
+                // fallback ignored
+              }
+            }}
+            className="h-9 sm:h-10 inline-flex items-center justify-center rev-btn-secondary px-3 font-bold text-xs sm:text-sm shadow-sm text-center whitespace-nowrap"
+            title="Copy party link for Owlbear Rodeo"
+          >
+            {partyLinkCopied ? 'Link Copied!' : 'Copy Party Link'}
+          </button>
+
+          <button
             onClick={() => setIsShareOpen(true)}
-            className={`rev-btn-primary px-4 py-2 font-bold text-sm shadow-sm text-center ${
+            className={`h-9 sm:h-10 inline-flex items-center justify-center rev-btn-primary px-4 font-bold text-xs sm:text-sm shadow-sm text-center whitespace-nowrap ${
               isLeader ? 'col-span-2 sm:col-span-1' : 'w-full sm:w-auto'
             }`}
           >
@@ -950,7 +982,7 @@ export default function PartyDetail({
             <button
               type="button"
               onClick={() => setIsNotifyModalOpen(true)}
-              className="rev-btn-secondary px-3 sm:px-3.5 py-2 font-bold text-xs sm:text-sm shadow-sm text-center whitespace-nowrap"
+              className="h-9 sm:h-10 inline-flex items-center justify-center rev-btn-secondary px-3 sm:px-3.5 font-bold text-xs sm:text-sm shadow-sm text-center whitespace-nowrap"
             >
               Notify Players
             </button>
@@ -963,7 +995,7 @@ export default function PartyDetail({
                 onClick={() => setIsLeaderMenuOpen(prev => !prev)}
                 aria-expanded={isLeaderMenuOpen}
                 aria-haspopup="menu"
-                className="w-full sm:w-auto justify-center rev-btn-secondary px-3 sm:px-3.5 py-2 font-bold text-xs sm:text-sm flex items-center gap-1.5 sm:gap-2 shadow-sm whitespace-nowrap"
+                className="w-full sm:w-auto h-9 sm:h-10 justify-center rev-btn-secondary px-3 sm:px-3.5 font-bold text-xs sm:text-sm flex items-center gap-1.5 sm:gap-2 shadow-sm whitespace-nowrap"
               >
                 <span>Leader Actions</span>
                 <svg
@@ -1038,7 +1070,15 @@ export default function PartyDetail({
         </div>
       )}
 
-      {partyView === 'combat' ? (
+      {partyView === 'npcs' && isLeader ? (
+        <Suspense fallback={<div className="sheet-panel p-8 text-sm text-center" style={{ color: 'var(--rev-text-muted)' }}>Loading party NPC storage...</div>}>
+          <PartyNpcStorage
+            partyId={partyId}
+            userId={userId}
+            onBroadcastNpcVitals={(payload) => broadcast('party:npc-vitals', payload)}
+          />
+        </Suspense>
+      ) : partyView === 'combat' ? (
         <Suspense fallback={<div className="sheet-panel p-8 text-sm text-center" style={{ color: 'var(--rev-text-muted)' }}>Loading combat tracker...</div>}>
         <CombatTracker
           partyId={partyId}
@@ -1070,6 +1110,7 @@ export default function PartyDetail({
             });
             broadcast('party:vitals', payload);
           }}
+          onBroadcastNpcVitals={(payload) => broadcast('party:npc-vitals', payload)}
         />
         </Suspense>
       ) : (

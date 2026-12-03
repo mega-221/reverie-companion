@@ -26,7 +26,6 @@ export type RollCategory =
   | 'combat'
   | 'destiny'
   | 'conviction'
-  | 'contested'
   | 'death_save'
   | 'custom'
   | 'strain_crisis_check';
@@ -59,8 +58,6 @@ export interface ActiveRollSession {
   baseModifiers: ModifierTerm[];
   targetLabel?: string;
   targetValue?: number;
-  isContested?: boolean;
-  contestedSide?: 'active' | 'passive';
   exertCount: number;
   totalStrainIncurred: number;
   destinyApplied?: {
@@ -104,8 +101,6 @@ export interface RollLogEntry {
   targetValue?: number;
   outcomeLabel: string;
   outcomeTone: 'radiant' | 'success' | 'failure' | 'neutral';
-  isContested?: boolean;
-  contestedSide?: 'active' | 'passive';
   overflowDamage?: number;
   createdAt: string;
 }
@@ -166,8 +161,6 @@ export function createRollSession(params: {
   baseModifiers?: ModifierTerm[];
   targetLabel?: string;
   targetValue?: number;
-  isContested?: boolean;
-  contestedSide?: 'active' | 'passive';
   testedConvictionIndex?: number;
   notes?: string[];
 }): ActiveRollSession {
@@ -230,8 +223,6 @@ export function createRollSession(params: {
     baseModifiers: (params.baseModifiers || []).filter((m) => m.value !== 0),
     targetLabel: params.targetLabel,
     targetValue: params.targetValue,
-    isContested: params.isContested,
-    contestedSide: params.contestedSide,
     exertCount: 0,
     totalStrainIncurred: 0,
     testedConvictionIndex: params.testedConvictionIndex,
@@ -375,24 +366,6 @@ export function computeRollOutcome(session: ActiveRollSession): ComputedRollOutc
     };
   }
 
-  if (session.isContested) {
-    const side = session.contestedSide || 'active';
-    const won = side === 'active' ? total > target : total >= target;
-    const tied = total === target;
-    return {
-      isPureCoinflip: false,
-      diceSum,
-      modSum,
-      total,
-      outcomeLabel: won
-        ? 'CONTEST WON'
-        : tied && side === 'active'
-        ? 'FAILED (TIE GOES TO PASSIVE)'
-        : 'CONTEST LOST',
-      outcomeTone: won ? 'success' : 'failure',
-    };
-  }
-
   if (session.category === 'strain_crisis_check') {
     const passed = total >= target;
     return {
@@ -469,8 +442,6 @@ export function buildRollLogEntry(char: Character, session: ActiveRollSession): 
     targetValue: session.targetValue,
     outcomeLabel: outcome.outcomeLabel,
     outcomeTone: outcome.outcomeTone,
-    isContested: session.isContested,
-    contestedSide: session.contestedSide,
     overflowDamage: outcome.overflowDamage,
     createdAt: session.createdAt,
   };
@@ -500,8 +471,6 @@ export function buildSkillRollSession(params: {
   getEntryByName?: (name: string) => CompendiumEntry | undefined;
   advantageMode?: AdvantageMode;
   targetValue?: number;
-  isContested?: boolean;
-  contestedSide?: 'active' | 'passive';
 }): ActiveRollSession {
   const { char, skillName, kind, getEntryByName } = params;
   const attr = getSkillAttributeKey(skillName, kind, char, getEntryByName);
@@ -536,20 +505,16 @@ export function buildSkillRollSession(params: {
   const attrFullName = ATTRIBUTE_NAMES[attr];
 
   return createRollSession({
-    category: params.isContested ? 'contested' : kind === 'core' ? 'skill' : 'special_skill',
+    category: kind === 'core' ? 'skill' : 'special_skill',
     title: skillName,
-    subtitle: params.isContested
-      ? `${attrFullName} · Contested Roll (${params.contestedSide === 'passive' ? 'Passive' : 'Active'})`
-      : `${attrFullName} · ${kind === 'core' ? 'Core Skill' : 'Special Skill'} Check`,
+    subtitle: `${attrFullName} · ${kind === 'core' ? 'Core Skill' : 'Special Skill'} Check`,
     accentColor: ATTRIBUTE_ACCENT_HEX[attr],
     accentTag: attrLabel,
     diceSizes: ['d6', 'd6', 'd6'],
     advantageMode,
     baseModifiers: modifiers,
-    targetLabel: params.targetValue !== undefined ? (params.isContested ? 'Opponent' : 'CL') : undefined,
+    targetLabel: params.targetValue !== undefined ? 'CL' : undefined,
     targetValue: params.targetValue,
-    isContested: params.isContested,
-    contestedSide: params.contestedSide,
     notes,
   });
 }

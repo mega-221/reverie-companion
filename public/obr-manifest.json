@@ -1,0 +1,14 @@
+{
+  "name": "Reverie Companion",
+  "version": "0.1.0",
+  "manifest_version": 1,
+  "description": "Connect Reverie Companion character sheets, party vitals, and combat tracking directly to Owlbear Rodeo.",
+  "icon": "/obr-icon.svg",
+  "action": {
+    "title": "Reverie Companion",
+    "icon": "/obr-icon.svg",
+    "popover": "/obr.html",
+    "height": 740,
+    "width": 960
+  }
+}

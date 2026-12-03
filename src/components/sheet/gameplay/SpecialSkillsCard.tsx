@@ -56,7 +56,7 @@ export default function SpecialSkillsCard({
         </div>
       )}
 
-      <div className={`sheet-panel p-4 h-full flex flex-col transition-all duration-200 ${!hasOrigin ? 'opacity-50 grayscale' : ''}`}>
+      <div className={`sheet-panel p-3 sm:p-4 h-full flex flex-col transition-all duration-200 ${!hasOrigin ? 'opacity-50 grayscale' : ''}`}>
         
         <div className="flex justify-between items-center border-b border-gray-700 pb-3 mb-3 shrink-0">
           <h2 className="text-xl font-spectral first-letter:text-[1.2em] first-letter:text-red-500 truncate text-gray-200">Special Skills</h2>
@@ -88,7 +88,6 @@ export default function SpecialSkillsCard({
             const attrVal = char.data.attributes[attr as keyof typeof char.data.attributes];
             const maxSkill = getSkillMaxRank(s.name, attrVal, originMin, char.data);
             const isSignature = getSignatureSkills(char.data).has(s.name);
-            const isFromOrigin = char.data.identity.inspirations?.includes(s.name);
             const isInspired = isSkillInspired(s.name, char.data);
 
             const currentRank = s.rank ?? 0;
@@ -97,14 +96,6 @@ export default function SpecialSkillsCard({
             const totalPenalty = injuryPenalty + burdenPenalty;
             const baseRank = Math.max(originMin, currentRank);
             const isPenalizedOrNegative = totalPenalty > 0 || baseRank < 0;
-            const affectingInjuries = char.data.trackers.injuries.filter(inj => inj.affectedAttributes.includes(attr.toUpperCase()));
-            const penaltySources: string[] = [];
-            if (injuryPenalty > 0) {
-              penaltySources.push(`Injuries (-${injuryPenalty}): ${affectingInjuries.map(inj => `${inj.name} (-${inj.severity})`).join(', ')}`);
-            }
-            if (burdenPenalty > 0) {
-              penaltySources.push(`Overburdened (-${burdenPenalty})`);
-            }
 
             const isDragHover =
               Boolean(s.name) &&
@@ -117,7 +108,7 @@ export default function SpecialSkillsCard({
                 data-roll-skill={s.name ? 'true' : undefined}
                 data-roll-skill-kind={s.name ? 'special' : undefined}
                 data-roll-skill-name={s.name || undefined}
-                className={`flex-1 flex items-center w-full bg-black/20 border rounded-lg px-2 min-h-[38px] transition-all ${
+                className={`flex-1 flex items-center justify-between gap-1.5 sm:gap-2 w-full min-w-0 bg-black/20 border rounded-lg px-2 py-1 min-h-[38px] transition-all ${
                   isDragHover
                     ? 'border-emerald-400 ring-2 ring-emerald-400 bg-emerald-500/20 shadow-[0_0_16px_rgba(16,185,129,0.35)]'
                     : 'border-gray-700'
@@ -125,60 +116,49 @@ export default function SpecialSkillsCard({
               >
                 
                 <div className="flex-1 min-w-0 flex items-center gap-1">
-                  <Tooltip text={SPECIAL_SKILL_DESCRIPTIONS[s.name] || ''} className="w-full" noBorder disabled={!hasOrigin}>
-                    <span className="truncate">{s.name || "— Select Skill —"}</span>
+                  <Tooltip text={SPECIAL_SKILL_DESCRIPTIONS[s.name] || ''} className="w-fit max-w-full min-w-0" noBorder disabled={!hasOrigin}>
+                    <span className="block truncate text-sm sm:text-base font-medium text-gray-200">{s.name || "— Select Skill —"}</span>
                   </Tooltip>
-                  {isInspired && (
-                    <Tooltip
-                      text={
-                        isSignature && isFromOrigin
-                          ? `Signature Skill & Inspiration (${char.data.identity.origin})`
-                          : isSignature
-                          ? 'Signature Skill: Inspired (-1 XP cost) & Max Rank 8 regardless of attribute'
-                          : `Inspiration: ${char.data.identity.origin}`
-                      }
-                      noBorder
-                      className="w-fit shrink-0"
-                      disabled={!hasOrigin}
-                    >
-                      <span className={`rev-keep-color rev-skill-star ${isSignature ? 'text-cyan-400' : 'text-yellow-500'} text-xs cursor-help`}>★</span>
-                    </Tooltip>
-                  )}
-                  {originMin > 0 && <Tooltip text={`Minimum bound: ${originMin} (from Origin)`} noBorder className="w-fit shrink-0" disabled={!hasOrigin}><span className="text-gray-500 text-[10px] cursor-help">🔒</span></Tooltip>}
                 </div>
 
-                <div className="flex items-center shrink-0 ml-2 gap-2">
+                <div className="flex items-center shrink-0 gap-1.5 sm:gap-2">
                   <Tooltip text={ATTRIBUTE_DESCRIPTIONS[attr as keyof typeof ATTRIBUTE_DESCRIPTIONS]} noBorder className="w-fit shrink-0" disabled={!hasOrigin}>
-                    <span className={`text-[9px] font-bold uppercase ${SKILL_GROUPS[attr as keyof typeof SKILL_GROUPS].color} border border-current px-1 py-0.5 rounded`}>{attr.toUpperCase()}</span>
+                    <span className={`text-[8px] sm:text-[9px] font-bold uppercase ${SKILL_GROUPS[attr as keyof typeof SKILL_GROUPS].color} border border-current px-1 py-0.5 rounded leading-none`}>{attr.toUpperCase()}</span>
                   </Tooltip>
                   
-                  <div className="flex items-center gap-2">
-                    <span className="text-gray-500 font-bold text-sm">+</span>
-                    {totalPenalty > 0 ? (
-                      <Tooltip text={`Rank: ${baseRank} • Roll penalty: -${totalPenalty}\n${penaltySources.join('\n')}`} noBorder className="w-fit" disabled={!hasOrigin}>
+                  {(() => {
+                    const rankOutlineClass = isSignature
+                      ? 'border-cyan-400'
+                      : isInspired
+                      ? 'border-yellow-500'
+                      : isPenalizedOrNegative
+                      ? 'border-red-900'
+                      : 'border-gray-700';
+                    const rankHoverClass = !hasOrigin
+                      ? 'cursor-not-allowed'
+                      : isSignature
+                      ? 'hover:border-cyan-300'
+                      : isInspired
+                      ? 'hover:border-yellow-400'
+                      : 'hover:border-red-500';
+                    return (
+                      <div className="flex items-center gap-1 sm:gap-2">
+                        <span className="text-gray-500 font-bold text-xs sm:text-sm">+</span>
                         <button 
                           onClick={() => setLevelUpTarget({ type: 'specialSkill', index: i })} 
                           disabled={!hasOrigin}
-                          className={`rev-keep-color border bg-black/40 p-1 w-10 h-8 flex items-center justify-center rounded shadow-inner focus:outline-none font-bold text-base text-red-500 border-red-900 transition-colors ${hasOrigin ? 'hover:border-red-500' : 'cursor-not-allowed'}`}
+                          className={`border bg-black/40 p-0.5 sm:p-1 w-8 sm:w-10 h-7 sm:h-8 flex items-center justify-center rounded shadow-inner focus:outline-none font-bold text-sm sm:text-base transition-colors ${
+                            isPenalizedOrNegative ? 'rev-keep-color text-red-500' : 'text-white'
+                          } ${rankOutlineClass} ${rankHoverClass}`}
                         >
                           {baseRank}
                         </button>
-                      </Tooltip>
-                    ) : (
-                      <button 
-                        onClick={() => setLevelUpTarget({ type: 'specialSkill', index: i })} 
-                        disabled={!hasOrigin}
-                        className={`border bg-black/40 p-1 w-10 h-8 flex items-center justify-center rounded shadow-inner focus:outline-none font-bold text-base transition-colors ${
-                          isPenalizedOrNegative ? 'rev-keep-color text-red-500 border-red-900' : 'text-white border-gray-700'
-                        } ${hasOrigin ? 'hover:border-red-500' : 'cursor-not-allowed'}`}
-                      >
-                        {baseRank}
-                      </button>
-                    )}
-                    <span className="text-gray-500 text-xs font-bold w-5 text-right">/ {maxSkill}</span>
-                  </div>
+                        <span className="text-gray-500 text-[11px] sm:text-xs font-bold w-4 sm:w-5 text-right whitespace-nowrap">/ {maxSkill}</span>
+                      </div>
+                    );
+                  })()}
 
-                  <div className="flex items-center gap-0.5 border-l border-gray-700 pl-2 ml-1">
+                  <div className="flex items-center gap-0 sm:gap-0.5 border-l border-gray-700 pl-1.5 sm:pl-2 ml-0.5">
                     <button
                       onClick={() => {
                         if (originMin > 0 || !hasOrigin) return;
@@ -186,13 +166,13 @@ export default function SpecialSkillsCard({
                         setIsSpecialSkillModalOpen(true);
                       }}
                       disabled={originMin > 0 || !hasOrigin}
-                      className={`rev-icon-btn rev-icon-btn-edit text-sm ${originMin === 0 && hasOrigin ? '' : 'cursor-not-allowed opacity-50'}`}
+                      className={`rev-icon-btn !w-6 !h-6 sm:!w-7 sm:!h-7 rev-icon-btn-edit text-xs sm:text-sm ${originMin === 0 && hasOrigin ? '' : 'cursor-not-allowed opacity-50'}`}
                       title="Replace Skill"
                     >
                       ✎
                     </button>
                     <button
-                      className={`rev-icon-btn rev-icon-btn-danger text-lg ${originMin === 0 && hasOrigin ? '' : 'cursor-not-allowed opacity-50'}`}
+                      className={`rev-icon-btn !w-6 !h-6 sm:!w-7 sm:!h-7 rev-icon-btn-danger text-base sm:text-lg ${originMin === 0 && hasOrigin ? '' : 'cursor-not-allowed opacity-50'}`}
                       disabled={originMin > 0 || !hasOrigin}
                       onClick={() => handleDelete(i, s.name)}
                       title="Remove Skill"

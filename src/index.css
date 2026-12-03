@@ -81,6 +81,7 @@ body {
 }
 
 html {
+  overflow-y: scroll;
   scrollbar-gutter: stable;
 }
 
@@ -218,12 +219,16 @@ html {
   }
   .rev-backdrop {
     background-color: var(--rev-modal-backdrop);
-    backdrop-filter: blur(var(--rev-backdrop-blur));
     -webkit-backdrop-filter: blur(var(--rev-backdrop-blur));
+    backdrop-filter: blur(var(--rev-backdrop-blur));
   }
   .rev-roll-blur {
-    backdrop-filter: blur(var(--rev-backdrop-blur));
     -webkit-backdrop-filter: blur(var(--rev-backdrop-blur));
+    backdrop-filter: blur(var(--rev-backdrop-blur));
+  }
+  .rev-roll-blur-none {
+    -webkit-backdrop-filter: blur(0px);
+    backdrop-filter: blur(0px);
   }
   .rev-divider {
     border-color: var(--rev-border);
@@ -1242,6 +1247,43 @@ select option {
   animation: diceSlotSettle 280ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
+@keyframes coinFlipStep {
+  0% {
+    transform: perspective(420px) rotateX(90deg) scale(0.96);
+  }
+  50% {
+    transform: perspective(420px) rotateX(0deg) scale(1.06);
+  }
+  100% {
+    transform: perspective(420px) rotateX(-90deg) scale(0.96);
+  }
+}
+
+@keyframes coinFlipSettle {
+  0% {
+    transform: perspective(420px) rotateX(90deg) translateY(-6px) scale(0.96);
+  }
+  65% {
+    transform: perspective(420px) rotateX(-16deg) translateY(2px) scale(1.03);
+  }
+  85% {
+    transform: perspective(420px) rotateX(6deg) translateY(0px) scale(1);
+  }
+  100% {
+    transform: perspective(420px) rotateX(0deg) translateY(0px) scale(1);
+  }
+}
+
+.coin-flip-step {
+  will-change: transform;
+  animation: coinFlipStep 115ms linear forwards;
+}
+
+.coin-flip-settle {
+  will-change: transform;
+  animation: coinFlipSettle 360ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
 /* --- CONVICTION & FAILING ANIMATIONS --- */
 
 /* Rank 1 (Both): Drift */
@@ -1573,5 +1615,37 @@ html[data-theme="colorless-sky"] .xp-max-container .border-cyan-400:hover {
   .rev-tier-grid > * {
     width: 100%;
     max-width: 285px;
+  }
+}
+
+/* --- PRINT / PDF EXPORT STYLES --- */
+@media print {
+  @page {
+    size: auto;
+    margin: 12mm;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+    color: #111827 !important;
+    overflow: visible !important;
+  }
+
+  .rev-print-hide,
+  header,
+  footer {
+    display: none !important;
+  }
+
+  .rev-print-sheet {
+    display: block !important;
+    background: #ffffff !important;
+    color: #111827 !important;
+  }
+
+  .rev-print-avoid-break {
+    break-inside: avoid;
+    page-break-inside: avoid;
   }
 }

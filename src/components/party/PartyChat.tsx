@@ -113,7 +113,8 @@ export default function PartyChat({
   const [localActiveTab, setLocalActiveTab] = useState<'chat' | 'log'>('chat');
   const activeTab = controlledActiveTab ?? localActiveTab;
   const [unreadLogs, setUnreadLogs] = useState(0);
-  const listEndRef = useRef<HTMLDivElement>(null);
+  const listContainerRef = useRef<HTMLDivElement>(null);
+  const hasScrolledInitialRef = useRef(false);
 
   const setActiveTab = (tab: 'chat' | 'log') => {
     setLocalActiveTab(tab);
@@ -140,6 +141,7 @@ export default function PartyChat({
   }, [partyId]);
 
   useEffect(() => {
+    hasScrolledInitialRef.current = false;
     setLoading(true);
     loadMessages();
   }, [loadMessages]);
@@ -210,8 +212,15 @@ export default function PartyChat({
   }, [messages]);
 
   useEffect(() => {
-    listEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-  }, [chatMessages.length, logItems.length]);
+    const el = listContainerRef.current;
+    if (!el || loading) return;
+    if (!hasScrolledInitialRef.current) {
+      el.scrollTop = el.scrollHeight;
+      hasScrolledInitialRef.current = true;
+      return;
+    }
+    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+  }, [chatMessages.length, logItems.length, loading, activeTab]);
 
   async function handleSend(e?: React.FormEvent) {
     if (e) e.preventDefault();
@@ -415,9 +424,12 @@ export default function PartyChat({
         </div>
       )}
 
-      <div className={`rev-inset p-3 overflow-y-auto no-scrollbar flex flex-col gap-2.5 ${
-        embedded ? 'h-64 sm:h-72 xl:h-[calc(100vh-22rem)] xl:min-h-[24rem] max-h-[50rem]' : 'h-64 sm:h-72 xl:h-[26rem]'
-      }`}>
+      <div
+        ref={listContainerRef}
+        className={`rev-inset p-3 overflow-y-auto no-scrollbar flex flex-col gap-2.5 ${
+          embedded ? 'h-64 sm:h-72 xl:h-[calc(100vh-22rem)] xl:min-h-[24rem] max-h-[50rem]' : 'h-64 sm:h-72 xl:h-[26rem]'
+        }`}
+      >
         {loading ? (
           <p className="text-xs animate-pulse my-auto text-center" style={{ color: 'var(--rev-text-faint)' }}>
             {activeTab === 'log' ? 'Loading roll log...' : 'Loading messages...'}
@@ -746,7 +758,6 @@ export default function PartyChat({
             );
           })
         )}
-        <div ref={listEndRef} />
       </div>
 
       {activeTab === 'chat' && (
