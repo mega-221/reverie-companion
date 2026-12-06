@@ -1,40 +1,78 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { CustomNpc, PartyNpcVitalsSyncPayload } from '../../types';
+import { useCompendium } from '../../CompendiumContext';
+import { getBasicCombatAbilities } from '../../utils/combatMath';
+import { applyVitalTrackerDelta, buildNpcVitalsPayload } from '../../utils/vitalMath';
 import CompactVitalMeter from './CompactVitalMeter';
 import { useConfirm } from '../sheet/ConfirmDialog';
 import {
+  PARTY_NPCS_COLUMN_SQL,
   createPartyNpc,
   ensureNpcTrackers,
+  getNumberedNpcInstanceName,
   loadNpcs,
   loadPartyNpcs,
+  subscribeAccountNpcTemplates,
   syncDeletePartyNpcFromCloud,
   syncLoadNpcsFromCloud,
   syncLoadPartyNpcsFromCloud,
   syncUpsertPartyNpcToCloud,
 } from '../../utils/npcStorage';
+import {
+  ALL_FOLDER_FILTER,
+  clearFolderOnItems,
+  collectFolders,
+  countUnfiledItems,
+  filterByFolder,
+  moveItemToFolder,
+  normalizeFolderName,
+  renameFolderOnItems,
+  resolveAvailableFolderSelection,
+  type FolderFilter,
+} from '../../utils/folderOrganizer';
+import {
+  FolderAssignControl,
+  FolderBar,
+  FolderMoveControl,
+  getFolderDragProps,
+} from '../common/FolderBar';
 
 export default function PartyNpcStorage({
   partyId,
   userId,
+  syncSignal = 0,
   onBroadcastNpcVitals,
+  onBroadcastNpcsChanged,
 }: {
   partyId: string;
   userId: string;
+  syncSignal?: number;
   onBroadcastNpcVitals: (payload: PartyNpcVitalsSyncPayload) => void;
+  onBroadcastNpcsChanged?: () => void;
 }) {
+  const { getAbilities } = useCompendium();
   const { askConfirm, confirmDialog } = useConfirm();
   const [partyNpcs, setPartyNpcs] = useState<CustomNpc[]>(() => loadPartyNpcs(partyId));
   const [personalNpcs, setPersonalNpcs] = useState<CustomNpc[]>(() => loadNpcs(userId));
   const [selectedId, setSelectedId] = useState<string | null>(() => loadPartyNpcs(partyId)[0]?.id ?? null);
   const [searchTerm, setSearchTerm] = useState('');
+  const [selectedFolder, setSelectedFolder] = useState<FolderFilter>(ALL_FOLDER_FILTER);
+  const [emptyFolders, setEmptyFolders] = useState<string[]>([]);
   const [importOpen, setImportOpen] = useState(false);
   const [tvgMode, setTvgMode] = useState(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [missingPartyColumn, setMissingPartyColumn] = useState(false);
+  const [copiedSql, setCopiedSql] = useState(false);
+  const [showBasicAbilities, setShowBasicAbilities] = useState(false);
+
+  const basicAbilities = useMemo(() => getBasicCombatAbilities(getAbilities), [getAbilities]);
 
   useEffect(() => {
     let cancelled = false;
     const localParty = loadPartyNpcs(partyId);
     setPartyNpcs(localParty);
+    setSelectedFolder(ALL_FOLDER_FILTER);
+    setEmptyFolders([]);
     setSelectedId((prev) =>
       prev && localParty.some((n) => n.id === prev) ? prev : (localParty[0]?.id ?? null)
     );
@@ -45,55 +83,61 @@ export default function PartyNpcStorage({
       setSelectedId((prev) =>
         prev && res.npcs.some((n) => n.id === prev) ? prev : (res.npcs[0]?.id ?? null)
       );
-      if (res.error) setSyncNotice(res.error);
+      setMissingPartyColumn(Boolean(res.missingPartyColumn));
+      setSyncNotice(res.error || null);
     });
 
     syncLoadNpcsFromCloud(userId).then((res) => {
       if (!cancelled) setPersonalNpcs(res.npcs);
     });
 
+    const unsubTemplates = subscribeAccountNpcTemplates(userId, (npcs) => {
+      if (!cancelled) setPersonalNpcs(npcs);
+    });
+
     return () => {
       cancelled = true;
+      unsubTemplates();
     };
-  }, [partyId, userId]);
+  }, [partyId, userId, syncSignal]);
 
   const selectedNpc = useMemo(
     () => partyNpcs.find((n) => n.id === selectedId) ?? null,
     [partyNpcs, selectedId]
   );
 
+  const folders = useMemo(
+    () => collectFolders(partyNpcs, (n) => n.folder, emptyFolders),
+    [partyNpcs, emptyFolders]
+  );
+  const unfiledCount = useMemo(
+    () => countUnfiledItems(partyNpcs, (n) => n.folder),
+    [partyNpcs]
+  );
+  const activeFolderFilter = useMemo(
+    () => resolveAvailableFolderSelection(selectedFolder, partyNpcs, (n) => n.folder, emptyFolders),
+    [selectedFolder, partyNpcs, emptyFolders]
+  );
+
   const filteredNpcs = useMemo(() => {
+    const folderFiltered = filterByFolder(partyNpcs, activeFolderFilter, (n) => n.folder);
     const q = searchTerm.trim().toLowerCase();
-    if (!q) return partyNpcs;
-    return partyNpcs.filter(
+    if (!q) return folderFiltered;
+    return folderFiltered.filter(
       (n) =>
         n.name.toLowerCase().includes(q) ||
         n.role.toLowerCase().includes(q) ||
-        n.className.toLowerCase().includes(q)
+        n.className.toLowerCase().includes(q) ||
+        (n.folder || '').toLowerCase().includes(q)
     );
-  }, [partyNpcs, searchTerm]);
+  }, [partyNpcs, activeFolderFilter, searchTerm]);
 
   const emitNpcVitals = (npc: CustomNpc) => {
     const ensured = ensureNpcTrackers(npc);
-    const t = ensured.trackers!;
-    onBroadcastNpcVitals({
-      npc_id: ensured.id,
-      party_id: partyId,
-      name: ensured.name,
-      vigor: t.vigor,
-      tvg: t.tvg,
-      vigorMax: ensured.stats.vigorMax,
-      strain: t.strain,
-      strainMax: Math.max(1, ensured.stats.strainMax),
-      dp: t.dp,
-      dpMax: Math.max(0, ensured.stats.dpMax),
-      ap: t.ap,
-      apMax: Math.max(0, ensured.stats.apMax),
-      updated_at: ensured.updatedAt,
-    });
+    onBroadcastNpcVitals(buildNpcVitalsPayload(partyId, ensured));
   };
 
-  const persistNpc = (nextNpc: CustomNpc) => {
+  const persistNpc = (nextNpc: CustomNpc, notifyStructureChange = false) => {
     const updated = ensureNpcTrackers({
       ...nextNpc,
       partyId,
@@ -105,30 +149,120 @@ export default function PartyNpcStorage({
     });
     emitNpcVitals(updated);
     void syncUpsertPartyNpcToCloud(userId, partyId, updated).then((res) => {
+      setMissingPartyColumn(Boolean(res.missingPartyColumn));
       if (res.error) setSyncNotice(res.error);
       else setSyncNotice(null);
+      if (notifyStructureChange) {
+        onBroadcastNpcsChanged?.();
+      }
     });
   };
 
+  const handleCreateFolder = (name: string) => {
+    const normalized = normalizeFolderName(name);
+    if (!normalized) return;
+    setEmptyFolders((prev) =>
+      prev.some((f) => f.toLowerCase() === normalized.toLowerCase()) ? prev : [...prev, normalized]
+    );
+  };
+
+  const handleRenameFolder = async (oldName: string, newName: string) => {
+    const now = new Date().toISOString();
+    const { nextItems, changedItems, resolvedName } = renameFolderOnItems(
+      partyNpcs,
+      oldName,
+      newName,
+      (n) => n.folder,
+      (n, folder) => ensureNpcTrackers({ ...n, partyId, folder, updatedAt: now })
+    );
+    if (!resolvedName) return;
+
+    setEmptyFolders((prev) =>
+      prev
+        .map((f) => (f.toLowerCase() === oldName.toLowerCase() ? resolvedName : f))
+        .filter((f, idx, arr) => arr.findIndex((x) => x.toLowerCase() === f.toLowerCase()) === idx)
+    );
+    if (changedItems.length > 0) {
+      setPartyNpcs(nextItems);
+      for (const changed of changedItems) {
+        await syncUpsertPartyNpcToCloud(userId, partyId, changed);
+      }
+      onBroadcastNpcsChanged?.();
+    }
+  };
+
+  const handleDeleteFolder = async (folderName: string) => {
+    const now = new Date().toISOString();
+    const { nextItems, changedItems } = clearFolderOnItems(
+      partyNpcs,
+      folderName,
+      (n) => n.folder,
+      (n, folder) => ensureNpcTrackers({ ...n, partyId, folder, updatedAt: now })
+    );
+    setEmptyFolders((prev) => prev.filter((f) => f.toLowerCase() !== folderName.toLowerCase()));
+    setSelectedFolder(ALL_FOLDER_FILTER);
+    if (changedItems.length > 0) {
+      setPartyNpcs(nextItems);
+      for (const changed of changedItems) {
+        await syncUpsertPartyNpcToCloud(userId, partyId, changed);
+      }
+      onBroadcastNpcsChanged?.();
+    }
+  };
+
+  const handleMovePartyNpcToFolder = (npcId: string, nextFolder: string | undefined) => {
+    const now = new Date().toISOString();
+    const { changedItem } = moveItemToFolder(
+      partyNpcs,
+      npcId,
+      nextFolder,
+      (n) => n.id,
+      (n) => n.folder,
+      (n, folder) => ensureNpcTrackers({ ...n, partyId, folder, updatedAt: now })
+    );
+    if (!changedItem) return;
+    persistNpc(changedItem, true);
+  };
+
   const handleCreateNpc = () => {
-    const created = createPartyNpc(partyId, { name: 'New Party NPC' });
+    const created = createPartyNpc(partyId, {
+      name: 'New Party NPC',
+      folder: normalizeFolderName(activeFolderFilter),
+    });
     setPartyNpcs((prev) => [created, ...prev]);
     setSelectedId(created.id);
     emitNpcVitals(created);
-    void syncUpsertPartyNpcToCloud(userId, partyId, created);
+    void syncUpsertPartyNpcToCloud(userId, partyId, created).then((res) => {
+      setMissingPartyColumn(Boolean(res.missingPartyColumn));
+      if (res.error) setSyncNotice(res.error);
+      else setSyncNotice(null);
+      onBroadcastNpcsChanged?.();
+    });
   };
 
   const handleImportFromLibrary = (source: CustomNpc) => {
+    const instancedName = getNumberedNpcInstanceName(
+      source.name,
+      partyNpcs.map((n) => n.name)
+    );
     const cloned = createPartyNpc(partyId, {
       ...source,
       id: undefined,
+      name: instancedName,
       partyId,
+      templateId: source.id,
+      folder: source.defaultInstanceFolder,
     });
     setPartyNpcs((prev) => [cloned, ...prev]);
     setSelectedId(cloned.id);
     setImportOpen(false);
     emitNpcVitals(cloned);
-    void syncUpsertPartyNpcToCloud(userId, partyId, cloned);
+    void syncUpsertPartyNpcToCloud(userId, partyId, cloned).then((res) => {
+      setMissingPartyColumn(Boolean(res.missingPartyColumn));
+      if (res.error) setSyncNotice(res.error);
+      else setSyncNotice(null);
+      onBroadcastNpcsChanged?.();
+    });
   };
 
   const handleDuplicate = (npc: CustomNpc) => {
@@ -141,7 +275,12 @@ export default function PartyNpcStorage({
     setPartyNpcs((prev) => [copy, ...prev]);
     setSelectedId(copy.id);
     emitNpcVitals(copy);
-    void syncUpsertPartyNpcToCloud(userId, partyId, copy);
+    void syncUpsertPartyNpcToCloud(userId, partyId, copy).then((res) => {
+      setMissingPartyColumn(Boolean(res.missingPartyColumn));
+      if (res.error) setSyncNotice(res.error);
+      else setSyncNotice(null);
+      onBroadcastNpcsChanged?.();
+    });
   };
 
   const handleDelete = async (npc: CustomNpc) => {
@@ -158,7 +297,10 @@ export default function PartyNpcStorage({
       if (selectedId === npc.id) setSelectedId(next[0]?.id ?? null);
       return next;
     });
-    await syncDeletePartyNpcFromCloud(userId, partyId, npc.id);
+    const res = await syncDeletePartyNpcFromCloud(userId, partyId, npc.id);
+    setMissingPartyColumn(Boolean(res.missingPartyColumn));
+    if (res.error) setSyncNotice(res.error);
+    onBroadcastNpcsChanged?.();
   };
 
   const adjustNpcVital = (
@@ -168,38 +310,32 @@ export default function PartyNpcStorage({
   ) => {
     const ensured = ensureNpcTrackers(npc);
     const t = ensured.trackers!;
-    const vMax = Math.max(1, ensured.stats.vigorMax);
-    const sMax = Math.max(1, ensured.stats.strainMax);
-    const dMax = Math.max(0, ensured.stats.dpMax);
-
-    let nextVigor = t.vigor;
-    let nextTvg = t.tvg;
-    let nextStrain = t.strain;
-    let nextDp = t.dp;
-    let nextAp = t.ap;
-
-    if (key === 'vigor') {
-      const absorbed = delta < 0 ? Math.min(nextTvg, -delta) : 0;
-      nextTvg = Math.max(0, nextTvg - absorbed);
-      nextVigor = Math.max(-vMax, Math.min(vMax, nextVigor + delta + absorbed));
-    } else if (key === 'tvg') {
-      nextTvg = Math.max(0, nextTvg + delta);
-    } else if (key === 'strain') {
-      nextStrain = Math.max(0, Math.min(sMax * 2, nextStrain + delta));
-    } else if (key === 'dp') {
-      nextDp = Math.max(0, Math.min(dMax, nextDp + delta));
-    } else if (key === 'ap') {
-      nextAp = Math.max(0, nextAp + delta);
-    }
+    const nextTrackers = applyVitalTrackerDelta(
+      {
+        vigor: t.vigor,
+        tvg: t.tvg,
+        strain: t.strain,
+        dp: t.dp,
+        ap: t.ap,
+      },
+      {
+        vigorMax: ensured.stats.vigorMax,
+        strainMax: Math.max(1, ensured.stats.strainMax),
+        dpMax: ensured.stats.dpMax,
+        endurance: ensured.attributes?.grt ?? 0,
+      },
+      key,
+      delta
+    );
 
     persistNpc({
       ...ensured,
       trackers: {
-        vigor: nextVigor,
-        tvg: nextTvg,
-        strain: nextStrain,
-        dp: nextDp,
-        ap: nextAp,
+        vigor: nextTrackers.vigor,
+        tvg: nextTrackers.tvg,
+        strain: nextTrackers.strain,
+        dp: nextTrackers.dp,
+        ap: nextTrackers.ap,
       },
     });
   };
@@ -263,8 +399,28 @@ export default function PartyNpcStorage({
       </div>
 
       {syncNotice && (
-        <div className="sheet-panel-red p-3 text-xs" style={{ color: 'var(--rev-accent-text)' }}>
-          {syncNotice}
+        <div className="sheet-panel-red p-3 text-xs flex flex-col gap-2" style={{ color: 'var(--rev-accent-text)' }}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>{syncNotice}</span>
+            {missingPartyColumn && (
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard?.writeText(PARTY_NPCS_COLUMN_SQL);
+                  setCopiedSql(true);
+                  window.setTimeout(() => setCopiedSql(false), 1800);
+                }}
+                className="rev-btn-secondary px-2.5 py-1 text-[11px] font-bold shrink-0"
+              >
+                {copiedSql ? 'Copied SQL' : 'Copy SQL Fix'}
+              </button>
+            )}
+          </div>
+          {missingPartyColumn && (
+            <pre className="p-2 rounded bg-black/40 border border-white/10 text-[11px] font-mono overflow-x-auto text-gray-200">
+              {PARTY_NPCS_COLUMN_SQL}
+            </pre>
+          )}
         </div>
       )}
 
@@ -316,6 +472,19 @@ export default function PartyNpcStorage({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         {/* Left: NPC List */}
         <div className="sheet-panel p-4 flex flex-col gap-3 lg:col-span-5 min-w-0">
+          <FolderBar
+            folders={folders}
+            totalCount={partyNpcs.length}
+            unfiledCount={unfiledCount}
+            selectedFolder={activeFolderFilter}
+            onSelectFolder={setSelectedFolder}
+            onCreateFolder={handleCreateFolder}
+            onRenameFolder={handleRenameFolder}
+            onDeleteFolder={handleDeleteFolder}
+            onDropItemToFolder={handleMovePartyNpcToFolder}
+            compact
+          />
+
           <input
             type="text"
             value={searchTerm}
@@ -328,7 +497,7 @@ export default function PartyNpcStorage({
             <div className="rev-inset p-6 text-center text-xs" style={{ color: 'var(--rev-text-muted)' }}>
               {partyNpcs.length === 0
                 ? 'No NPCs in this party storage yet. Create one or import from your NPC library.'
-                : 'No NPCs match your search.'}
+                : 'No NPCs match your current folder or search.'}
             </div>
           ) : (
             <div className="flex flex-col gap-2 max-h-[34rem] overflow-y-auto pr-0.5">
@@ -337,11 +506,19 @@ export default function PartyNpcStorage({
                 const t = npc.trackers!;
                 const isSelected = npc.id === selectedId;
                 return (
-                  <button
+                  <div
                     key={npc.id}
-                    type="button"
+                    role="button"
+                    tabIndex={0}
+                    {...getFolderDragProps(npc.id)}
                     onClick={() => setSelectedId(npc.id)}
-                    className={`text-left p-3 rounded-lg border transition-colors flex flex-col gap-2 ${
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setSelectedId(npc.id);
+                      }
+                    }}
+                    className={`cursor-pointer text-left p-3 rounded-lg border transition-colors flex flex-col gap-2 ${
                       isSelected ? 'ring-1' : ''
                     }`}
                     style={{
@@ -350,17 +527,32 @@ export default function PartyNpcStorage({
                     }}
                   >
                     <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="font-bold text-sm truncate" style={{ color: 'var(--rev-text-bright)' }}>
-                          {npc.name}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <div className="font-bold text-sm truncate" style={{ color: 'var(--rev-text-bright)' }}>
+                            {npc.name}
+                          </div>
+                          {activeFolderFilter === ALL_FOLDER_FILTER && npc.folder && (
+                            <span className="text-[9px] px-1.5 py-0.5 rounded bg-black/30 border border-gray-700 shrink-0" style={{ color: 'var(--rev-text-muted)' }}>
+                              {npc.folder}
+                            </span>
+                          )}
                         </div>
                         <div className="text-[11px] truncate" style={{ color: 'var(--rev-text-muted)' }}>
                           {[npc.role || 'NPC', `Tier ${npc.tier}`, `EVA ${npc.stats.eva}`].join(' · ')}
                         </div>
                       </div>
-                      <span className="text-[10px] font-bold uppercase tracking-wider shrink-0" style={{ color: 'var(--rev-accent-text)' }}>
-                        CR {npc.classRank}
-                      </span>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <FolderMoveControl
+                          value={npc.folder}
+                          folders={folders}
+                          onCreateFolder={handleCreateFolder}
+                          onChange={(folder) => handleMovePartyNpcToFolder(npc.id, folder)}
+                        />
+                        <span className="text-[10px] font-bold uppercase tracking-wider shrink-0" style={{ color: 'var(--rev-accent-text)' }}>
+                          CR {npc.classRank}
+                        </span>
+                      </div>
                     </div>
 
                     <div className="grid grid-cols-3 gap-2 pt-1 border-t rev-divider-subtle">
@@ -384,7 +576,7 @@ export default function PartyNpcStorage({
                         max={Math.max(1, npc.stats.dpMax)}
                       />
                     </div>
-                  </button>
+                  </div>
                 );
               })}
             </div>
@@ -530,7 +722,7 @@ export default function PartyNpcStorage({
                       <input
                         type="text"
                         value={npc.name}
-                        onChange={(e) => persistNpc({ ...npc, name: e.target.value })}
+                        onChange={(e) => persistNpc({ ...npc, name: e.target.value }, true)}
                         className="rev-input px-2.5 py-2 font-normal text-sm"
                       />
                     </label>
@@ -539,10 +731,19 @@ export default function PartyNpcStorage({
                       <input
                         type="text"
                         value={npc.role}
-                        onChange={(e) => persistNpc({ ...npc, role: e.target.value })}
+                        onChange={(e) => persistNpc({ ...npc, role: e.target.value }, true)}
                         className="rev-input px-2.5 py-2 font-normal text-sm"
                       />
                     </label>
+                    <div className="sm:col-span-2">
+                      <FolderAssignControl
+                        label="Folder"
+                        value={npc.folder}
+                        folders={folders}
+                        onCreateFolder={handleCreateFolder}
+                        onChange={(folder) => handleMovePartyNpcToFolder(npc.id, folder)}
+                      />
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
@@ -569,7 +770,7 @@ export default function PartyNpcStorage({
                           onChange={(e) => {
                             const val = Math.max(field.min, Number(e.target.value) || 0);
                             if (field.key === 'tier') {
-                              persistNpc({ ...npc, tier: val });
+                              persistNpc({ ...npc, tier: val }, true);
                             } else {
                               persistNpc({
                                 ...npc,
@@ -593,6 +794,42 @@ export default function PartyNpcStorage({
                       className="rev-input p-2.5 font-normal text-xs resize-y"
                     />
                   </label>
+
+                  <div className="rev-inset p-3 flex flex-col gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowBasicAbilities((prev) => !prev)}
+                      className="flex items-center justify-between gap-2 text-left text-xs font-bold"
+                      style={{ color: 'var(--rev-text-secondary)' }}
+                    >
+                      <span>Inherited Basic Abilities ({basicAbilities.length})</span>
+                      <span className="text-[11px]" style={{ color: 'var(--rev-accent-text)' }}>
+                        {showBasicAbilities ? 'Hide' : 'Show'}
+                      </span>
+                    </button>
+                    {showBasicAbilities && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-1 border-t rev-divider-subtle">
+                        {basicAbilities.map((ab) => (
+                          <div key={ab.id} className="rev-surface border rounded px-2 py-1.5 text-[11px]">
+                            <div className="font-bold truncate" style={{ color: 'var(--rev-text-bright)' }}>
+                              {ab.name}
+                              {ab.speed ? ` · ${ab.speed}` : ''}
+                            </div>
+                            <div className="text-[10px] truncate" style={{ color: 'var(--rev-text-muted)' }}>
+                              {[
+                                ab.acc ? `${ab.acc} ACC` : null,
+                                ab.dmg ? `${ab.dmg} DMG` : null,
+                                ab.snCost > 0 ? `${ab.snCost} SN` : null,
+                                ab.range || null,
+                              ]
+                                .filter(Boolean)
+                                .join(' · ') || ab.effect}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 </>
               );
             })()

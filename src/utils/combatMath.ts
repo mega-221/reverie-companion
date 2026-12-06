@@ -238,6 +238,129 @@ function resolvePcEquipment(
   return results;
 }
 
+const BASIC_ABILITY_ORDER = [
+  'Cautious Attack',
+  'Reckless Attack',
+  'Dodge',
+  'Brace',
+  'Reload/Switch',
+  'Interact/Consumable',
+  'Dash',
+];
+
+export const DEFAULT_BASIC_COMBAT_ABILITIES: CombatAbility[] = [
+  {
+    id: 'basic-cautious-attack',
+    name: 'Cautious Attack',
+    sourceKind: 'basic',
+    type: 'attack',
+    speed: '>>',
+    range: 'Melee/Ranged',
+    requirement: 'none',
+    snCost: 0,
+    acc: '+1',
+    dmg: '-1',
+    effect: '',
+  },
+  {
+    id: 'basic-reckless-attack',
+    name: 'Reckless Attack',
+    sourceKind: 'basic',
+    type: 'attack',
+    speed: '>>',
+    range: 'Melee/Ranged',
+    requirement: 'none',
+    snCost: 0,
+    acc: '-1',
+    dmg: '+1',
+    effect: '',
+  },
+  {
+    id: 'basic-dodge',
+    name: 'Dodge',
+    sourceKind: 'basic',
+    type: 'defensive',
+    speed: '>>',
+    requirement: 'none',
+    snCost: 0,
+    eva: '+0',
+    effect: 'Gain EVA equal to your Dexterity/2, rounded down, until the end of your turn.',
+  },
+  {
+    id: 'basic-brace',
+    name: 'Brace',
+    sourceKind: 'basic',
+    type: 'defensive',
+    speed: '>>',
+    requirement: 'none',
+    snCost: 0,
+    eva: '+0',
+    effect: 'Your armour points are increased by your Endurance/2, rounded down, until the end of your turn.',
+  },
+  {
+    id: 'basic-reload-switch',
+    name: 'Reload/Switch',
+    sourceKind: 'basic',
+    type: 'defensive',
+    speed: '>>',
+    requirement: 'none',
+    snCost: 0,
+    eva: '+0',
+    effect: 'Reload your currently equipped weapon, switch your equipped weapon or pick up an object from the ground.',
+  },
+  {
+    id: 'basic-interact-consumable',
+    name: 'Interact/Consumable',
+    sourceKind: 'basic',
+    type: 'utility',
+    speed: '>',
+    requirement: 'none',
+    snCost: 0,
+    effect: 'Perform a skill check while interacting with the environment or use a consumable item on yourself or an adjacent target.',
+  },
+  {
+    id: 'basic-dash',
+    name: 'Dash',
+    sourceKind: 'basic',
+    type: 'utility',
+    speed: '>',
+    requirement: 'none',
+    snCost: 1,
+    effect: 'Gain an additional movement action.',
+  },
+];
+
+export function getBasicCombatAbilities(
+  getAbilities?: () => CompendiumEntry[]
+): CombatAbility[] {
+  const fromCompendium = getAbilities ? getAbilities().filter((a) => a.data?.source === 'Basic') : [];
+  if (fromCompendium.length === 0) {
+    return DEFAULT_BASIC_COMBAT_ABILITIES.map((ab) => ({ ...ab }));
+  }
+  return fromCompendium
+    .slice()
+    .sort((a, b) => {
+      const ia = BASIC_ABILITY_ORDER.indexOf(a.name);
+      const ib = BASIC_ABILITY_ORDER.indexOf(b.name);
+      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+    })
+    .map((a) => ({
+      id: `basic-${a.id}`,
+      name: a.name,
+      sourceKind: 'basic',
+      type: (a.data.type as CombatAbility['type']) || 'utility',
+      speed: a.data.speed || '',
+      upkeep: a.data.upkeep || '',
+      range: a.data.range || '',
+      requirement: a.data.requirement || '',
+      snCost: Number(a.data.sn_cost ?? 0) || 0,
+      acc: a.data.acc ? String(a.data.acc) : '',
+      dmg: a.data.dmg ? String(a.data.dmg) : '',
+      eva: a.data.eva ? String(a.data.eva) : '',
+      effect: String(a.data.description || ''),
+    }));
+}
+
 export function buildCombatantFromCharacter(
   char: Character,
   side: CombatantSide,
@@ -258,27 +381,8 @@ export function buildCombatantFromCharacter(
   const offhandWeapon = equipmentList.find((e) => e.slot === 'offHand' && e.category?.toLowerCase() === 'weapon');
   const offhandEvaBonus = offhandWeapon ? 1 : 0;
 
-  const basicOrder = ['Cautious Attack', 'Reckless Attack', 'Dodge', 'Brace', 'Reload/Switch', 'Dash', 'Interact/Consumable'];
   const allAbs = getAbilities();
-
-  const basicAbs: CombatAbility[] = allAbs
-    .filter((a) => a.data.source === 'Basic')
-    .sort((a, b) => (basicOrder.indexOf(a.name) === -1 ? 99 : basicOrder.indexOf(a.name)) - (basicOrder.indexOf(b.name) === -1 ? 99 : basicOrder.indexOf(b.name)))
-    .map((a) => ({
-      id: `basic-${a.id}`,
-      name: a.name,
-      sourceKind: 'basic',
-      type: (a.data.type as any) || 'utility',
-      speed: a.data.speed || '',
-      upkeep: a.data.upkeep || '',
-      range: a.data.range || '',
-      requirement: a.data.requirement || '',
-      snCost: Number(a.data.sn_cost ?? 0) || 0,
-      acc: a.data.acc ? String(a.data.acc) : '',
-      dmg: a.data.dmg ? String(a.data.dmg) : '',
-      eva: a.data.eva ? String(a.data.eva) : '',
-      effect: String(a.data.description || ''),
-    }));
+  const basicAbs = getBasicCombatAbilities(getAbilities);
 
   const classAbs: CombatAbility[] = allAbs
     .filter(
@@ -395,7 +499,8 @@ export function buildCombatantFromCharacter(
 export function buildCombatantFromNpc(
   npc: CustomNpc,
   side: CombatantSide,
-  displayName?: string
+  displayName?: string,
+  getAbilities?: () => CompendiumEntry[]
 ): Combatant {
   const equippedItems = (npc.items || []).filter((item) => Boolean(item.equippedSlot));
   const equipmentList: CombatEquipmentItem[] = equippedItems.map((item) => ({
@@ -411,7 +516,7 @@ export function buildCombatantFromNpc(
   }));
   const mainHandItem = equippedItems.find((item) => item.equippedSlot === 'mainHand');
 
-  const abilities: CombatAbility[] = (npc.abilities || []).map((ab) => ({
+  const npcAbilities: CombatAbility[] = (npc.abilities || []).map((ab) => ({
     id: ab.id,
     name: ab.name,
     sourceKind: 'npc',
@@ -426,11 +531,17 @@ export function buildCombatantFromNpc(
     effect: ab.effect || '',
   }));
 
+  const existingNames = new Set(npcAbilities.map((ab) => ab.name.trim().toLowerCase()));
+  const basicAbs = getBasicCombatAbilities(getAbilities).filter(
+    (ab) => !existingNames.has(ab.name.trim().toLowerCase())
+  );
+  const abilities: CombatAbility[] = [...npcAbilities, ...basicAbs];
+
   return {
     id: `npc-${npc.id}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
     side,
     kind: 'npc',
-    sourceNpcId: npc.id,
+    sourceNpcId: npc.partyId ? npc.id : undefined,
     name: displayName || npc.name,
     subtitle: [npc.role, npc.className].filter(Boolean).join(' · ') || 'Custom Creature',
     tier: npc.tier,

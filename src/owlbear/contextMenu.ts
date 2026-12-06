@@ -1,11 +1,38 @@
 import OBR from '@owlbear-rodeo/sdk';
-import { ASSIGN_CONTEXT_MENU_ID, ASSIGN_POPOVER_ID } from './constants';
+import {
+  ASSIGN_CONTEXT_MENU_ID,
+  ASSIGN_POPOVER_ID,
+  TOKEN_LINK_META_KEY,
+  VITALS_CONTEXT_MENU_ID,
+} from './constants';
 
 let contextMenuRegistered = false;
 
 export async function setupObrContextMenu(): Promise<void> {
   if (!OBR.isAvailable || !OBR.isReady || contextMenuRegistered) return;
   contextMenuRegistered = true;
+
+  await OBR.contextMenu.create({
+    id: VITALS_CONTEXT_MENU_ID,
+    icons: [
+      {
+        icon: '/obr-icon.svg',
+        label: 'Reverie Vitals',
+        filter: {
+          min: 1,
+          max: 1,
+          every: [
+            { key: 'type', value: 'IMAGE' },
+            { key: ['metadata', TOKEN_LINK_META_KEY], value: undefined, operator: '!=' },
+          ],
+        },
+      },
+    ],
+    embed: {
+      url: '/obr.html?mode=context-vitals',
+      height: 160,
+    },
+  });
 
   await OBR.contextMenu.create({
     id: ASSIGN_CONTEXT_MENU_ID,
@@ -27,8 +54,8 @@ export async function setupObrContextMenu(): Promise<void> {
       await OBR.popover.open({
         id: ASSIGN_POPOVER_ID,
         url: `/obr.html?mode=assign&tokenId=${encodeURIComponent(target.id)}`,
-        height: 490,
-        width: 348,
+        height: 550,
+        width: 364,
         anchorElementId: elementId,
       });
     },

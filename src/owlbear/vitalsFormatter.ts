@@ -1,6 +1,7 @@
 import { apMax, dpMax, strainMax, vigorMax } from '../calc';
 import type {
   Character,
+  CombatEncounterState,
   CompendiumEntry,
   CustomNpc,
   PartyNpcVitalsSyncPayload,
@@ -8,7 +9,13 @@ import type {
 } from '../types';
 import { safeCharacterData } from '../utils/characterSync';
 import { ensureNpcTrackers } from '../utils/npcStorage';
-import type { ObrVitalsSnapshot, TokenCharacterLink, VitalKind } from './types';
+import type {
+  CombatTokenOutline,
+  ObrVitalsSnapshot,
+  TokenCharacterLink,
+  VitalKind,
+  VitalsBarPosition,
+} from './types';
 
 export type FormattedSegment = {
   filled: boolean;
@@ -31,12 +38,15 @@ export type FormattedVitalBar = {
   valueText: string;
   useContinuousFallback: boolean;
   fillRatio: number;
+  overflowRatio: number;
   tvgRatio: number;
   segments: FormattedSegment[];
 };
 
 export const UNFILLED_SEGMENT_HEX = '#374151';
 export const TVG_SEGMENT_HEX = '#76a5af';
+export const OBR_CANVAS_LABEL_FONT = 'Cinzel, Georgia, serif';
+export const OBR_CANVAS_VALUE_FONT = 'Lora, Georgia, serif';
 
 export function extractVitalsFromCharacter(
   char: Character,
@@ -273,11 +283,15 @@ export function formatVitalBar(
 
   const valueText =
     isVigor && effectiveTvg > 0
-      ? `${current}+${effectiveTvg}/${max}`
+      ? `${current + effectiveTvg}/${max}`
       : `${current}/${max}`;
 
   const valueColor = current < 0 ? '#ef4444' : '#f5f5f4';
   const fillRatio = Math.max(0, Math.min(1, current / safeMax));
+  const overflowRatio =
+    isStrain && current > safeMax
+      ? Math.max(0, Math.min(1, (current - safeMax) / safeMax))
+      : 0;
   const tvgRatio = isVigor && totalBars > 0 ? effectiveTvg / totalBars : 0;
 
   return {
@@ -294,6 +308,7 @@ export function formatVitalBar(
     valueText,
     useContinuousFallback,
     fillRatio,
+    overflowRatio,
     tvgRatio,
     segments,
   };
@@ -359,23 +374,62 @@ export function formatApCornerCounter(
   };
 }
 
+export function computeCombatOutlineMap(
+  encounter: CombatEncounterState | null | undefined
+): Map<string, CombatTokenOutline> {
+  const result = new Map<string, CombatTokenOutline>();
+  if (!encounter || !encounter.active || !Array.isArray(encounter.combatants)) {
+    return result;
+  }
+
+  for (const c of encounter.combatants) {
+    const entityId = c.kind === 'pc' ? c.sourceCharacterId : c.sourceNpcId;
+    if (!entityId) continue;
+
+    const nextOutline: CombatTokenOutline =
+      encounter.activeCombatantId === c.id
+        ? 'active'
+        : !c.hasActed
+          ? 'pending'
+          : 'none';
+
+    const existing = result.get(entityId);
+    if (
+      !existing ||
+      nextOutline === 'active' ||
+      (nextOutline === 'pending' && existing === 'none')
+    ) {
+      result.set(entityId, nextOutline);
+    }
+  }
+
+  return result;
+}
+
 export function computeVitalsSignature(
-  snapshot: ObrVitalsSnapshot,
+  snapshot: ObrVitalsSnapshot | null | undefined,
   link: TokenCharacterLink,
-  boundsKey: string
+  boundsKey: string,
+  themeKey = '',
+  effectivePosition: VitalsBarPosition = link.position,
+  combatOutline: CombatTokenOutline = 'none'
 ): string {
   return [
-    snapshot.characterId,
-    snapshot.vigor,
-    snapshot.tvg,
-    snapshot.vigorMax,
-    snapshot.strain,
-    snapshot.strainMax,
-    snapshot.ap,
-    snapshot.apMax,
+    snapshot?.characterId ?? link.characterId,
+    snapshot?.vigor ?? 0,
+    snapshot?.tvg ?? 0,
+    snapshot?.vigorMax ?? 0,
+    snapshot?.strain ?? 0,
+    snapshot?.strainMax ?? 0,
+    snapshot?.ap ?? 0,
+    snapshot?.apMax ?? 0,
+    snapshot ? 1 : 0,
     link.showVitals ? 1 : 0,
     link.showAp ? 1 : 0,
-    link.position,
+    effectivePosition,
+    combatOutline,
     boundsKey,
+    themeKey,
+    'v5',
   ].join('|');
 }

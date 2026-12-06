@@ -7,7 +7,6 @@ import type {
   CharacterData,
   PartyMessage,
   PartyNotificationPayload,
-  PartyVitalsSyncPayload,
 } from './types';
 import { useCompendium } from './CompendiumContext';
 import { 
@@ -24,6 +23,7 @@ import {
 } from './utils/characterSync';
 import { createCharacterSheetExport } from './utils/characterSheetTransfer';
 import { executePartyTransferAction } from './utils/itemTransfer';
+import { applyVitalTrackerDelta, buildCharacterVitalsPayload } from './utils/vitalMath';
 import { vigorMax, strainMax, dpMax, apMax } from './calc';
 import {
   getMaxAccessibleAbilityRank,
@@ -555,20 +555,7 @@ export default function CharacterSheet({
         if (unchanged) return;
       }
 
-      const payload: PartyVitalsSyncPayload = {
-        character_id: nextChar.id,
-        name: nextChar.name,
-        vigor: nextV,
-        tvg: nextTvg,
-        vigorMax: nextVMax,
-        strain: nextS,
-        strainMax: nextSMax,
-        dp: nextD,
-        dpMax: nextDMax,
-        ap: nextA,
-        apMax: nextAMax,
-        updated_at: new Date().toISOString(),
-      };
+      const payload = buildCharacterVitalsPayload(nextChar, getEntryByName);
 
       for (const pid of partyIds) {
         sendEphemeralBroadcast(`party-sync:${pid}`, 'party:vitals', payload);
@@ -787,72 +774,47 @@ export default function CharacterSheet({
   function updateTracker(key: 'vigor' | 'tvg' | 'strain' | 'dp' | 'ap' | 'acc', amount: number) {
     if (effectiveReadOnly || !charRef.current) return;
     const currentChar = charRef.current;
-    const current = currentChar.data.trackers[key];
-    let max = Infinity;
-    let min = 0;
-    const tvg = Math.max(0, currentChar.data.trackers.tvg || 0);
-    const tvgAbsorbed = key === 'vigor' && amount < 0
-      ? Math.min(tvg, -amount)
-      : 0;
-    const adjustedAmount = key === 'vigor' ? amount + tvgAbsorbed : amount;
+    const outcome = applyVitalTrackerDelta(
+      currentChar.data.trackers,
+      {
+        vigorMax: vigorMax(currentChar.data),
+        strainMax: strainMax(currentChar.data),
+        dpMax: dpMax(currentChar.data),
+        endurance: currentChar.data.skills.Endurance || 0,
+      },
+      key,
+      amount
+    );
 
-    if (key === 'vigor') {
-      const baseMax = vigorMax(currentChar.data);
-      max = baseMax;
-      min = -baseMax;
-    }
-    if (key === 'tvg') min = 0;
-    if (key === 'strain') max = strainMax(currentChar.data) * 2;
-    if (key === 'dp') max = dpMax(currentChar.data);
-
-    const nextVal = Math.max(min, Math.min(max, current + adjustedAmount));
-    const sLimit = key === 'strain' ? strainMax(currentChar.data) : 0;
-    const crossedStrainLimit = key === 'strain' && current < sLimit && nextVal >= sLimit;
-
-    if (key === 'strain' && nextVal >= max) {
+    if (outcome.triggeredStrainOverload) {
       setPulseState('active');
-      const endurance = currentChar.data.skills.Endurance || 0;
-      const targetVigor = 1 + endurance;
-      const currentVigor = currentChar.data.trackers.vigor;
-      const vigorLoss = Math.max(0, currentVigor - targetVigor);
-      const tvgLoss = Math.min(tvg, vigorLoss);
-      const newVigor = currentVigor - (vigorLoss - tvgLoss);
-      const halfMax = max / 2;
-
       patch({
         trackers: {
           ...currentChar.data.trackers,
-          vigor: newVigor,
-          tvg: tvg - tvgLoss,
-          strain: halfMax,
+          vigor: outcome.vigor,
+          tvg: outcome.tvg,
+          strain: outcome.strain,
         },
       });
 
       setTimeout(() => setPulseState('fading'), 2000);
       setTimeout(() => setPulseState('none'), 3000);
-
-      if (crossedStrainLimit && canEdit) {
-        if (activeRollSession) {
-          if (activeRollSession.category !== 'strain_crisis_check') {
-            pendingStrainCrisisCheckRef.current = true;
-          }
-        } else {
-          setIsStrainConvictionPromptOpen(true);
-        }
-      }
-      return;
+    } else {
+      patch({
+        trackers: {
+          ...currentChar.data.trackers,
+          vigor: outcome.vigor,
+          tvg: outcome.tvg,
+          strain: outcome.strain,
+          dp: outcome.dp,
+          ap: outcome.ap,
+          acc: outcome.acc ?? currentChar.data.trackers.acc,
+          ...(key === 'ap' ? { apInitialized: true } : {}),
+        },
+      });
     }
 
-    patch({
-      trackers: {
-        ...currentChar.data.trackers,
-        [key]: nextVal,
-        ...(tvgAbsorbed > 0 ? { tvg: tvg - tvgAbsorbed } : {}),
-        ...(key === 'ap' ? { apInitialized: true } : {}),
-      },
-    });
-
-    if (crossedStrainLimit && canEdit) {
+    if (outcome.crossedStrainLimit && canEdit) {
       if (activeRollSession) {
         if (activeRollSession.category !== 'strain_crisis_check') {
           pendingStrainCrisisCheckRef.current = true;

@@ -8,6 +8,7 @@ import type {
   PartyMember,
   PartyMessage,
   PartyNotificationPayload,
+  PartyNpcVitalsSyncPayload,
   PartyVitalsSyncPayload,
 } from './types';
 import { useConfirm } from './components/sheet/ConfirmDialog';
@@ -18,6 +19,9 @@ import { useBodyScrollLock } from './hooks/useBodyScrollLock';
 import { useEscapeKey } from './hooks/useEscapeKey';
 import { safeCharacterData, saveAndMirrorCharacter } from './utils/characterSync';
 import { executePartyTransferAction, type PartyTransferOffer } from './utils/itemTransfer';
+import { fetchEnrichedPartyCharacters, type SharedPartyCharacterRow } from './utils/partyData';
+import { buildCharacterVitalsPayload } from './utils/vitalMath';
+import { getCombatStorageKey, normalizeCombatEncounter } from './utils/combatTrackerState';
 import NotifyPlayersModal from './components/party/NotifyPlayersModal';
 import PartyNotificationPopup from './components/party/PartyNotificationPopup';
 import PartyDateTransitionPopup, { type PartyDateTransition } from './components/party/PartyDateTransitionPopup';
@@ -44,12 +48,14 @@ export default function PartyDetail({
   partyId,
   userId,
   userUsername,
+  active = true,
   onBack,
   onInspectCharacter,
 }: {
   partyId: string;
   userId: string;
   userUsername: string;
+  active?: boolean;
   onBack: () => void;
   onInspectCharacter: (character: Character) => void;
 }) {
@@ -59,6 +65,9 @@ export default function PartyDetail({
   const [memberUsernames, setMemberUsernames] = useState<Map<string, string>>(new Map());
   const [sharedChars, setSharedChars] = useState<SharedCharacterEntry[]>([]);
   const [liveVitalsMap, setLiveVitalsMap] = useState<Map<string, PartyVitalsSyncPayload>>(new Map());
+  const [incomingLiveVitals, setIncomingLiveVitals] = useState<PartyVitalsSyncPayload | null>(null);
+  const [incomingNpcVitals, setIncomingNpcVitals] = useState<PartyNpcVitalsSyncPayload | null>(null);
+  const [partyNpcsSyncSignal, setPartyNpcsSyncSignal] = useState(0);
   const [userCharacters, setUserCharacters] = useState<Character[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -109,47 +118,23 @@ export default function PartyDetail({
     });
   }, [userId]);
 
-  const buildSharedEntries = useCallback(
-    async (sharedList: any[], profileMap: Map<string, string>): Promise<SharedCharacterEntry[]> => {
-      const charIds = Array.from(new Set(sharedList.map(s => s.character_id).filter(Boolean)));
-      const liveCharMap = new Map<string, Character>();
-
-      if (charIds.length > 0) {
-        const { data: liveChars } = await supabase
-          .from('characters')
-          .select('*')
-          .in('id', charIds);
-        if (liveChars) {
-          for (const lc of liveChars as Character[]) {
-            liveCharMap.set(lc.id, lc);
-          }
+  const pruneStaleLiveVitals = useCallback((loadedEntries: SharedCharacterEntry[]) => {
+    setLiveVitalsMap(prev => {
+      if (prev.size === 0) return prev;
+      const loadedTimeByCharId = new Map(
+        loadedEntries.map(e => [e.character_id, Date.parse(e.character.updated_at || '') || 0])
+      );
+      const next = new Map<string, PartyVitalsSyncPayload>();
+      for (const [cid, payload] of prev.entries()) {
+        const liveTime = Date.parse(payload.updated_at || '') || 0;
+        const dbTime = loadedTimeByCharId.get(cid) ?? 0;
+        if (liveTime > dbTime) {
+          next.set(cid, payload);
         }
       }
-
-      return sharedList.map(s => {
-        const live = liveCharMap.get(s.character_id);
-        return {
-          id: s.id,
-          party_id: s.party_id,
-          character_id: s.character_id,
-          user_id: s.user_id,
-          username: profileMap.get(s.user_id) || s.user_id.slice(0, 8),
-          character: live || {
-            id: s.character_id,
-            user_id: s.user_id,
-            name: s.character_name || 'Unnamed Character',
-            data: s.character_data || {},
-            allowed_editors: Array.isArray(s.character_data?.allowedEditors)
-              ? s.character_data.allowedEditors
-              : [],
-            created_at: s.created_at,
-            updated_at: s.created_at,
-          },
-        };
-      });
-    },
-    []
-  );
+      return next;
+    });
+  }, []);
 
   const loadPartyData = useCallback(
     async (showLoader = true) => {
@@ -199,10 +184,10 @@ export default function PartyDetail({
 
         if (sharedErr) throw sharedErr;
 
-        const sharedList = (sharedData as any[]) || [];
-        const enrichedShared = await buildSharedEntries(sharedList, profileMap);
+        const sharedList = (sharedData as SharedPartyCharacterRow[]) || [];
+        const enrichedShared = await fetchEnrichedPartyCharacters(sharedList, profileMap);
         setSharedChars(enrichedShared);
-        setLiveVitalsMap(new Map());
+        pruneStaleLiveVitals(enrichedShared);
 
         const { data: myChars } = await supabase
           .from('characters')
@@ -220,7 +205,7 @@ export default function PartyDetail({
         if (showLoader) setLoading(false);
       }
     },
-    [partyId, userId, buildSharedEntries]
+    [partyId, userId, pruneStaleLiveVitals]
   );
 
   const refreshSharedCharsOnly = useCallback(async () => {
@@ -229,14 +214,23 @@ export default function PartyDetail({
       .select('*')
       .eq('party_id', partyId);
     if (!sharedData) return;
-    const enriched = await buildSharedEntries(sharedData as any[], memberUsernames);
+    const enriched = await fetchEnrichedPartyCharacters(sharedData as SharedPartyCharacterRow[], memberUsernames);
     setSharedChars(enriched);
-    setLiveVitalsMap(new Map());
-  }, [partyId, memberUsernames, buildSharedEntries]);
+    pruneStaleLiveVitals(enriched);
+  }, [partyId, memberUsernames, pruneStaleLiveVitals]);
 
   useEffect(() => {
     loadPartyData(true);
   }, [loadPartyData]);
+
+  const wasActiveRef = useRef(active);
+  useEffect(() => {
+    if (active && !wasActiveRef.current) {
+      setChatRefreshSignal(n => n + 1);
+      void refreshSharedCharsOnly();
+    }
+    wasActiveRef.current = active;
+  }, [active, refreshSharedCharsOnly]);
 
   useEffect(() => {
     return () => {
@@ -266,6 +260,7 @@ export default function PartyDetail({
           next.set(payload.character_id, payload);
           return next;
         });
+        setIncomingLiveVitals(payload);
         if (typeof payload.name === 'string') {
           setSharedChars(prev =>
             prev.map(entry =>
@@ -278,6 +273,13 @@ export default function PartyDetail({
             )
           );
         }
+      },
+      'party:npc-vitals': (payload: PartyNpcVitalsSyncPayload) => {
+        if (!payload?.npc_id || payload.party_id !== partyId) return;
+        setIncomingNpcVitals(payload);
+      },
+      'party:npcs': () => {
+        setPartyNpcsSyncSignal(n => n + 1);
       },
       'party:calendar': (payload) => {
         if (!payload?.calendar_date) return;
@@ -331,6 +333,23 @@ export default function PartyDetail({
       'party:combat': (payload: CombatEncounterState) => {
         if (payload?.id) {
           setIncomingCombatSync(payload);
+        }
+      },
+      'party:combat-request': () => {
+        if (!partyId || typeof window === 'undefined') return;
+        try {
+          const raw = window.localStorage.getItem(getCombatStorageKey(partyId));
+          if (!raw) return;
+          const encounter = normalizeCombatEncounter(JSON.parse(raw));
+          if (encounter.active) {
+            void sendEphemeralBroadcast(
+              `party-sync:${partyId}`,
+              'party:combat',
+              encounter as unknown as Record<string, unknown>
+            );
+          }
+        } catch {
+          // ignore
         }
       },
     },
@@ -654,20 +673,11 @@ export default function PartyDetail({
     );
 
     if (notif.grantResource === 'dp') {
-      const vitalsPayload: PartyVitalsSyncPayload = {
-        character_id: targetCharacterId,
-        name: liveChar.name,
-        vigor: nextData.trackers.vigor,
-        tvg: nextData.trackers.tvg,
-        vigorMax: vigorMax(nextData),
-        strain: nextData.trackers.strain,
-        strainMax: strainMax(nextData),
-        dp: nextData.trackers.dp,
-        dpMax: dpMax(nextData),
-        ap: nextData.trackers.ap ?? 0,
-        apMax: apMax(nextData, getEntryByName),
-        updated_at: updatedAt,
-      };
+      const vitalsPayload = buildCharacterVitalsPayload(
+        { ...liveChar, data: nextData, updated_at: updatedAt },
+        getEntryByName,
+        updatedAt
+      );
       setLiveVitalsMap(prev => {
         const next = new Map(prev);
         next.set(targetCharacterId, vitalsPayload);
@@ -741,20 +751,7 @@ export default function PartyDetail({
     );
 
     if (updates.trackers) {
-      const vitalsPayload: PartyVitalsSyncPayload = {
-        character_id: crisisChar.id,
-        name: crisisChar.name,
-        vigor: nextData.trackers.vigor,
-        tvg: nextData.trackers.tvg,
-        vigorMax: vigorMax(nextData),
-        strain: nextData.trackers.strain,
-        strainMax: strainMax(nextData),
-        dp: nextData.trackers.dp,
-        dpMax: dpMax(nextData),
-        ap: nextData.trackers.ap ?? 0,
-        apMax: apMax(nextData, getEntryByName),
-        updated_at: updatedAt,
-      };
+      const vitalsPayload = buildCharacterVitalsPayload(updatedChar, getEntryByName, updatedAt);
       setLiveVitalsMap(prev => {
         const next = new Map(prev);
         next.set(crisisChar.id, vitalsPayload);
@@ -1075,7 +1072,9 @@ export default function PartyDetail({
           <PartyNpcStorage
             partyId={partyId}
             userId={userId}
+            syncSignal={partyNpcsSyncSignal}
             onBroadcastNpcVitals={(payload) => broadcast('party:npc-vitals', payload)}
+            onBroadcastNpcsChanged={() => broadcast('party:npcs', { partyId })}
           />
         </Suspense>
       ) : partyView === 'combat' ? (
@@ -1089,6 +1088,9 @@ export default function PartyDetail({
           partyChat={partyChatPanel}
           onPartyChatTabChange={setPartyChatTab}
           incomingCombatSync={incomingCombatSync}
+          incomingVitals={incomingLiveVitals}
+          incomingNpcVitals={incomingNpcVitals}
+          partyNpcsSyncSignal={partyNpcsSyncSignal}
           onBroadcastCombat={(state) => broadcast('party:combat', state)}
           onSyncCharacterUpdate={(updatedChar) => {
             setSharedChars(prev =>

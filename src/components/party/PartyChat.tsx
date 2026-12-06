@@ -148,7 +148,8 @@ export default function PartyChat({
 
   useEffect(() => {
     if (refreshSignal > 0) {
-      loadMessages();
+      hasScrolledInitialRef.current = false;
+      void loadMessages();
     }
   }, [refreshSignal, loadMessages]);
 
@@ -239,7 +240,7 @@ export default function PartyChat({
     setError(null);
     setRlsDeleteBlocked(false);
     setDraft('');
-    setMessages(prev => [...prev, newMsg].slice(-100));
+    setMessages(prev => [...prev, newMsg].slice(-200));
 
     // Broadcast immediately over active pure-broadcast channel
     onBroadcastMessage(newMsg);
@@ -288,7 +289,7 @@ export default function PartyChat({
         if (prev.some(m => m.id === msg.id)) return prev;
         const next = [...prev, msg];
         next.sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
-        return next.slice(-100);
+        return next.slice(-200);
       });
       if (!delErr && (!deletedRows || deletedRows.length === 0)) {
         setRlsDeleteBlocked(true);

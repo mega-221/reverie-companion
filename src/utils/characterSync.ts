@@ -4,14 +4,18 @@ import type { AllowedEditor, Character, CharacterData, CompendiumEntry, Inventor
 import { calculateTierFromLevel, getSpendableXp } from '../components/sheet/progression/progressionData';
 import { apMax, vigorMax } from '../calc';
 
+import { normalizeFolderName } from './folderOrganizer';
+
 /**
  * Normalizes a partial/older CharacterData blob safely with full default structures.
  */
 export function safeCharacterData(raw?: Partial<CharacterData>): CharacterData {
   const base = defaultCharacterData();
+  const folder = normalizeFolderName(raw?.folder);
   const safeData: CharacterData = {
     ...base,
     ...raw,
+    folder,
     identity: {
       ...base.identity,
       ...(raw?.identity || {}),

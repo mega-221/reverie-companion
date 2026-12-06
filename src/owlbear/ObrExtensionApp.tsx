@@ -1,8 +1,25 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import OBR from '@owlbear-rodeo/sdk';
 import { supabase } from '../supabase';
-import type { Character } from '../types';
-import PartyDashboard from '../PartyDashboard';
+import type { Character, CustomNpc } from '../types';
+import {
+  ALL_FOLDER_FILTER,
+  UNFILED_FOLDER_FILTER,
+  clearFolderOnItems,
+  collectFolders,
+  countUnfiledItems,
+  filterByFolder,
+  normalizeFolderName,
+  renameFolderOnItems,
+  resolveAvailableFolderSelection,
+  type FolderFilter,
+} from '../utils/folderOrganizer';
+import { normalizeNpc } from '../utils/npcStorage';
+import {
+  FolderBar,
+  FolderMoveControl,
+  getFolderDragProps,
+} from '../components/common/FolderBar';
 import { ASSIGN_POPOVER_ID } from './constants';
 import { buildPartyLinkUrl } from './partyLink';
 import { useObrRealtimeSync } from './useObrRealtimeSync';
@@ -12,16 +29,26 @@ import ObrVitalBarsPreview from './components/ObrVitalBarsPreview';
 
 const PartyDetail = lazy(() => import('../PartyDetail'));
 const CharacterSheet = lazy(() => import('../CharacterSheet'));
+const NpcEditorForm = lazy(() => import('../components/npcs/NpcEditorForm'));
 const RulesBrowser = lazy(() =>
   import('../components/rules/RulesBrowser').then((m) => ({ default: m.RulesBrowser }))
 );
 
-type ObrViewTab = 'tokens' | 'party' | 'parties';
+type ObrViewTab = 'tokens' | 'party';
+type ObrNpcBrowserTab = 'party' | 'account';
+type ObrUrlMode = 'main' | 'assign' | 'context-vitals';
 
-function getObrUrlParams() {
+function getObrUrlParams(): { mode: ObrUrlMode; tokenId: string | null } {
   const params = new URLSearchParams(window.location.search);
+  const rawMode = params.get('mode');
+  const mode: ObrUrlMode =
+    rawMode === 'assign'
+      ? 'assign'
+      : rawMode === 'context-vitals'
+        ? 'context-vitals'
+        : 'main';
   return {
-    mode: params.get('mode') === 'assign' ? 'assign' : 'main',
+    mode,
     tokenId: params.get('tokenId'),
   };
 }
@@ -40,6 +67,8 @@ export default function ObrExtensionApp() {
     linkedTokens,
     selectedToken,
     scenePartyId,
+    universalPosition,
+    setUniversalVitalsPosition,
     linkedParty,
     isPartyLeader,
     partyLinkError,
@@ -47,23 +76,54 @@ export default function ObrExtensionApp() {
     disconnectParty,
     userParties,
     assignableEntities,
+    cachedEditableIds,
+    accountNpcTemplates,
+    accountNpcSyncError,
+    missingNpcTable,
+    refreshAccountNpcTemplates,
     vitalsByCharId,
     loadingData,
     dataError,
     assignTokenToEntity,
+    createAndAssignPartyNpc,
+    addAccountNpcToParty,
+    savePartyNpcDetails,
+    saveAccountNpcDetails,
     updateTokenLinkOptions,
+    updateTokenFromLink,
     unlinkToken,
     adjustEntityVital,
     forceSyncAll,
   } = useObrRealtimeSync();
 
   const [activeView, setActiveView] = useState<ObrViewTab>('tokens');
+  const [npcBrowserTab, setNpcBrowserTab] = useState<ObrNpcBrowserTab>('party');
+  const [npcSearch, setNpcSearch] = useState('');
+  const [linkedTokensFolderFilter, setLinkedTokensFolderFilter] =
+    useState<FolderFilter>(ALL_FOLDER_FILTER);
+  const [partyNpcFolderFilter, setPartyNpcFolderFilter] =
+    useState<FolderFilter>(ALL_FOLDER_FILTER);
+  const [accountNpcFolderFilter, setAccountNpcFolderFilter] =
+    useState<FolderFilter>(ALL_FOLDER_FILTER);
+  const [partyNpcExtraFolders, setPartyNpcExtraFolders] = useState<string[]>([]);
+  const [accountNpcExtraFolders, setAccountNpcExtraFolders] = useState<string[]>([]);
+  const [defaultInstanceExtraFolders, setDefaultInstanceExtraFolders] = useState<string[]>([]);
   const [compactPopover, setCompactPopover] = useState(false);
   const [partyLinkInput, setPartyLinkInput] = useState('');
   const [changingParty, setChangingParty] = useState(false);
   const [connectingParty, setConnectingParty] = useState(false);
   const [editingTokenId, setEditingTokenId] = useState<string | null>(null);
   const [syncingNow, setSyncingNow] = useState(false);
+  const [updatingTokenId, setUpdatingTokenId] = useState<string | null>(null);
+  const [updatedTokenId, setUpdatedTokenId] = useState<string | null>(null);
+
+  const [editingNpcSheet, setEditingNpcSheet] = useState<{
+    source: 'party' | 'account';
+    npc: CustomNpc;
+  } | null>(null);
+  const [savingNpcSheet, setSavingNpcSheet] = useState(false);
+  const [savedNpcNotice, setSavedNpcNotice] = useState(false);
+  const [addedToPartyNpcId, setAddedToPartyNpcId] = useState<string | null>(null);
 
   const [inspectingChar, setInspectingChar] = useState<{
     id: string;
@@ -80,14 +140,305 @@ export default function ObrExtensionApp() {
     [assignableEntities]
   );
 
+  const partyNpcEntries = useMemo(
+    () => assignableEntities.filter((e) => e.entityKind === 'npc' && e.npc),
+    [assignableEntities]
+  );
+
+  const partyNpcList = useMemo(
+    () => partyNpcEntries.map((e) => e.npc!),
+    [partyNpcEntries]
+  );
+
   const pcCount = useMemo(
     () => assignableEntities.filter((e) => e.entityKind === 'character').length,
     [assignableEntities]
   );
-  const npcCount = useMemo(
-    () => assignableEntities.filter((e) => e.entityKind === 'npc').length,
-    [assignableEntities]
+  const npcCount = partyNpcEntries.length;
+
+  const existingPartyNpcNames = useMemo(
+    () => partyNpcEntries.map((e) => e.name),
+    [partyNpcEntries]
   );
+
+  const partyNpcFolders = useMemo(
+    () => collectFolders(partyNpcList, (npc) => npc.folder, partyNpcExtraFolders),
+    [partyNpcList, partyNpcExtraFolders]
+  );
+
+  const partyNpcUnfiledCount = useMemo(
+    () => countUnfiledItems(partyNpcList, (npc) => npc.folder),
+    [partyNpcList]
+  );
+
+  const effectivePartyNpcFolder = useMemo(
+    () =>
+      resolveAvailableFolderSelection(
+        partyNpcFolderFilter,
+        partyNpcList,
+        (npc) => npc.folder,
+        partyNpcExtraFolders
+      ),
+    [partyNpcFolderFilter, partyNpcList, partyNpcExtraFolders]
+  );
+
+  const accountNpcFolders = useMemo(
+    () => collectFolders(accountNpcTemplates, (tpl) => tpl.folder, accountNpcExtraFolders),
+    [accountNpcTemplates, accountNpcExtraFolders]
+  );
+
+  const accountNpcUnfiledCount = useMemo(
+    () => countUnfiledItems(accountNpcTemplates, (tpl) => tpl.folder),
+    [accountNpcTemplates]
+  );
+
+  const effectiveAccountNpcFolder = useMemo(
+    () =>
+      resolveAvailableFolderSelection(
+        accountNpcFolderFilter,
+        accountNpcTemplates,
+        (tpl) => tpl.folder,
+        accountNpcExtraFolders
+      ),
+    [accountNpcFolderFilter, accountNpcTemplates, accountNpcExtraFolders]
+  );
+
+  const defaultInstanceFolders = useMemo(() => {
+    const names = [
+      ...accountNpcTemplates.map((tpl) => tpl.defaultInstanceFolder ?? tpl.folder),
+      ...partyNpcList.map((npc) => npc.folder),
+      ...defaultInstanceExtraFolders,
+    ];
+    return collectFolders(names, (name) => name);
+  }, [accountNpcTemplates, partyNpcList, defaultInstanceExtraFolders]);
+
+  const linkedTokenFolders = useMemo(
+    () =>
+      collectFolders(linkedTokens, ({ link }) =>
+        link.entityKind === 'npc' ? entityByIdMap.get(link.characterId)?.npc?.folder : undefined
+      ),
+    [linkedTokens, entityByIdMap]
+  );
+
+  const effectiveLinkedTokensFolder = useMemo(
+    () =>
+      resolveAvailableFolderSelection(
+        linkedTokensFolderFilter,
+        linkedTokens,
+        ({ link }) =>
+          link.entityKind === 'npc' ? entityByIdMap.get(link.characterId)?.npc?.folder : undefined
+      ),
+    [linkedTokensFolderFilter, linkedTokens, entityByIdMap]
+  );
+
+  const filteredLinkedTokens = useMemo(
+    () =>
+      filterByFolder(linkedTokens, effectiveLinkedTokensFolder, ({ link }) =>
+        link.entityKind === 'npc' ? entityByIdMap.get(link.characterId)?.npc?.folder : undefined
+      ),
+    [linkedTokens, effectiveLinkedTokensFolder, entityByIdMap]
+  );
+
+  const filteredPartyNpcs = useMemo(() => {
+    const byFolder = filterByFolder(
+      partyNpcEntries,
+      effectivePartyNpcFolder,
+      (entry) => entry.npc?.folder
+    );
+    const q = npcSearch.trim().toLowerCase();
+    if (!q) return byFolder;
+    return byFolder.filter(
+      (entry) =>
+        entry.name.toLowerCase().includes(q) ||
+        entry.subtitle.toLowerCase().includes(q) ||
+        (entry.npc?.folder || '').toLowerCase().includes(q)
+    );
+  }, [partyNpcEntries, effectivePartyNpcFolder, npcSearch]);
+
+  const filteredAccountTemplates = useMemo(() => {
+    const byFolder = filterByFolder(
+      accountNpcTemplates,
+      effectiveAccountNpcFolder,
+      (tpl) => tpl.folder
+    );
+    const q = npcSearch.trim().toLowerCase();
+    if (!q) return byFolder;
+    return byFolder.filter(
+      (tpl) =>
+        tpl.name.toLowerCase().includes(q) ||
+        (tpl.role || '').toLowerCase().includes(q) ||
+        (tpl.className || '').toLowerCase().includes(q) ||
+        (tpl.folder || '').toLowerCase().includes(q) ||
+        (tpl.defaultInstanceFolder || '').toLowerCase().includes(q)
+    );
+  }, [accountNpcTemplates, effectiveAccountNpcFolder, npcSearch]);
+
+  async function handleUpdateTokenName(tokenId: string) {
+    if (updatingTokenId) return;
+    setUpdatingTokenId(tokenId);
+    try {
+      await updateTokenFromLink(tokenId);
+      setUpdatedTokenId(tokenId);
+      window.setTimeout(() => {
+        setUpdatedTokenId((prev) => (prev === tokenId ? null : prev));
+      }, 1400);
+    } finally {
+      setUpdatingTokenId(null);
+    }
+  }
+
+  async function handleSaveEditingNpc(nextOverride?: CustomNpc) {
+    if (!editingNpcSheet || savingNpcSheet) return;
+    const target = normalizeNpc(nextOverride || editingNpcSheet.npc);
+    setSavingNpcSheet(true);
+    try {
+      const saved =
+        editingNpcSheet.source === 'party'
+          ? await savePartyNpcDetails(target)
+          : await saveAccountNpcDetails(target);
+      if (saved) {
+        setEditingNpcSheet((prev) => (prev ? { ...prev, npc: saved } : null));
+        setSavedNpcNotice(true);
+        window.setTimeout(() => setSavedNpcNotice(false), 1400);
+      }
+    } finally {
+      setSavingNpcSheet(false);
+    }
+  }
+
+  function handleUpdateEditingNpc(
+    updater: (prev: CustomNpc) => CustomNpc,
+    immediateSave = false
+  ) {
+    setEditingNpcSheet((prev) => {
+      if (!prev) return null;
+      const nextNpc = updater(prev.npc);
+      if (immediateSave) {
+        void (prev.source === 'party'
+          ? savePartyNpcDetails(nextNpc)
+          : saveAccountNpcDetails(nextNpc));
+      }
+      return { ...prev, npc: nextNpc };
+    });
+  }
+
+  async function handleAddTemplateToParty(template: CustomNpc) {
+    if (!isPartyLeader || savingNpcSheet) return;
+    setSavingNpcSheet(true);
+    try {
+      const created = await addAccountNpcToParty(template);
+      if (created) {
+        setAddedToPartyNpcId(template.id);
+        window.setTimeout(() => {
+          setAddedToPartyNpcId((prev) => (prev === template.id ? null : prev));
+        }, 1600);
+      }
+    } finally {
+      setSavingNpcSheet(false);
+    }
+  }
+
+  function handleCreatePartyNpcFolder(name: string) {
+    const normalized = normalizeFolderName(name);
+    if (!normalized) return;
+    setPartyNpcExtraFolders((prev) =>
+      prev.some((f) => f.toLowerCase() === normalized.toLowerCase()) ? prev : [...prev, normalized]
+    );
+  }
+
+  function handleCreateAccountNpcFolder(name: string) {
+    const normalized = normalizeFolderName(name);
+    if (!normalized) return;
+    setAccountNpcExtraFolders((prev) =>
+      prev.some((f) => f.toLowerCase() === normalized.toLowerCase()) ? prev : [...prev, normalized]
+    );
+  }
+
+  function handleCreateDefaultInstanceFolder(name: string) {
+    const normalized = normalizeFolderName(name);
+    if (!normalized) return;
+    setDefaultInstanceExtraFolders((prev) =>
+      prev.some((f) => f.toLowerCase() === normalized.toLowerCase()) ? prev : [...prev, normalized]
+    );
+  }
+
+  async function handleMovePartyNpcToFolder(npcId: string, folder: string | undefined) {
+    const target = partyNpcList.find((npc) => npc.id === npcId);
+    if (!target) return;
+    const normalized = normalizeFolderName(folder);
+    if (normalizeFolderName(target.folder) === normalized) return;
+    await savePartyNpcDetails({ ...target, folder: normalized });
+  }
+
+  async function handleMoveAccountNpcToFolder(npcId: string, folder: string | undefined) {
+    const target = accountNpcTemplates.find((tpl) => tpl.id === npcId);
+    if (!target) return;
+    const normalized = normalizeFolderName(folder);
+    if (normalizeFolderName(target.folder) === normalized) return;
+    await saveAccountNpcDetails({ ...target, folder: normalized });
+  }
+
+  async function handleRenamePartyNpcFolder(oldName: string, newName: string) {
+    const { changedItems, resolvedName } = renameFolderOnItems(
+      partyNpcList,
+      oldName,
+      newName,
+      (npc) => npc.folder,
+      (npc, folder) => ({ ...npc, folder })
+    );
+    if (resolvedName) {
+      setPartyNpcExtraFolders((prev) =>
+        prev.map((f) => (f.toLowerCase() === oldName.toLowerCase() ? resolvedName : f))
+      );
+      setPartyNpcFolderFilter(resolvedName);
+    }
+    await Promise.all(changedItems.map((npc) => savePartyNpcDetails(npc)));
+  }
+
+  async function handleDeletePartyNpcFolder(name: string) {
+    const { changedItems } = clearFolderOnItems(
+      partyNpcList,
+      name,
+      (npc) => npc.folder,
+      (npc, folder) => ({ ...npc, folder })
+    );
+    setPartyNpcExtraFolders((prev) =>
+      prev.filter((f) => f.toLowerCase() !== name.toLowerCase())
+    );
+    setPartyNpcFolderFilter(ALL_FOLDER_FILTER);
+    await Promise.all(changedItems.map((npc) => savePartyNpcDetails(npc)));
+  }
+
+  async function handleRenameAccountNpcFolder(oldName: string, newName: string) {
+    const { changedItems, resolvedName } = renameFolderOnItems(
+      accountNpcTemplates,
+      oldName,
+      newName,
+      (tpl) => tpl.folder,
+      (tpl, folder) => ({ ...tpl, folder })
+    );
+    if (resolvedName) {
+      setAccountNpcExtraFolders((prev) =>
+        prev.map((f) => (f.toLowerCase() === oldName.toLowerCase() ? resolvedName : f))
+      );
+      setAccountNpcFolderFilter(resolvedName);
+    }
+    await Promise.all(changedItems.map((tpl) => saveAccountNpcDetails(tpl)));
+  }
+
+  async function handleDeleteAccountNpcFolder(name: string) {
+    const { changedItems } = clearFolderOnItems(
+      accountNpcTemplates,
+      name,
+      (tpl) => tpl.folder,
+      (tpl, folder) => ({ ...tpl, folder })
+    );
+    setAccountNpcExtraFolders((prev) =>
+      prev.filter((f) => f.toLowerCase() !== name.toLowerCase())
+    );
+    setAccountNpcFolderFilter(ALL_FOLDER_FILTER);
+    await Promise.all(changedItems.map((tpl) => saveAccountNpcDetails(tpl)));
+  }
 
   useEffect(() => {
     if (mode !== 'main' || !obrAvailable || !obrReady) return;
@@ -125,7 +476,7 @@ export default function ObrExtensionApp() {
     }
   }
 
-  async function handleQuickSelectParty(partyId: string, openWorkspace = false) {
+  async function handleQuickSelectParty(partyId: string) {
     if (connectingParty) return;
     setConnectingParty(true);
     try {
@@ -134,10 +485,8 @@ export default function ObrExtensionApp() {
         setPartyLinkInput('');
         setChangingParty(false);
         setInspectingChar(null);
+        setEditingNpcSheet(null);
         setRulesView(null);
-        if (openWorkspace) {
-          setActiveView('party');
-        }
       }
     } finally {
       setConnectingParty(false);
@@ -156,8 +505,10 @@ export default function ObrExtensionApp() {
           </h2>
           {!compact && (
             <p className="text-xs text-zinc-400 mt-1 leading-relaxed">
-              Paste a Reverie Party Link (or click a party below) to sync party characters, Combat Tracker, Party Chat, Calendar
-              {userParties.some((p) => p.owner_id === user?.id) ? ', and leader-only NPC Storage' : ''} inside Owlbear Rodeo.
+              Paste a Reverie Party Link (or click a party below) to sync party characters, Combat
+              Tracker, Party Chat, Calendar
+              {userParties.some((p) => p.owner_id === user?.id) ? ', and leader-only NPC Storage' : ''}{' '}
+              inside Owlbear Rodeo.
             </p>
           )}
         </div>
@@ -228,7 +579,7 @@ export default function ObrExtensionApp() {
                   key={p.id}
                   type="button"
                   disabled={connectingParty}
-                  onClick={() => handleQuickSelectParty(p.id)}
+                  onClick={() => void handleQuickSelectParty(p.id)}
                   className={`text-left px-3 py-2 rounded-lg border text-xs flex items-center justify-between gap-2 transition-colors ${
                     isCurrent
                       ? 'border-sky-300/60 bg-sky-950/35 text-white'
@@ -250,13 +601,20 @@ export default function ObrExtensionApp() {
 
   if (authLoading) {
     return (
-      <div className="min-h-screen rev-canvas flex items-center justify-center p-4 text-xs text-zinc-400">
+      <div className="min-h-screen rev-canvas flex items-center justify-center p-3 text-xs text-zinc-400">
         Connecting to Reverie Companion...
       </div>
     );
   }
 
   if (!user) {
+    if (mode === 'context-vitals') {
+      return (
+        <div className="min-h-screen rev-canvas p-2.5 flex items-center justify-center text-center text-xs text-zinc-300">
+          Open the Reverie extension panel and sign in to view or edit token vitals.
+        </div>
+      );
+    }
     return (
       <div className="min-h-screen rev-canvas">
         <ObrAuthPanel />
@@ -265,6 +623,86 @@ export default function ObrExtensionApp() {
   }
 
   const needsPartyGate = !scenePartyId || (!loadingData && !linkedParty);
+
+  // Right-click context menu embedded vitals panel for individual linked tokens
+  if (mode === 'context-vitals') {
+    const contextToken = queryTokenId
+      ? sceneTokens.find((t) => t.id === queryTokenId) ?? null
+      : selectedToken;
+    const link = contextToken?.link ?? null;
+
+    if (!obrReady || !sceneReady || (!contextToken && sceneTokens.length === 0)) {
+      return <div className="h-screen overflow-hidden rev-canvas" />;
+    }
+
+    if (needsPartyGate) {
+      return (
+        <div className="h-screen overflow-hidden rev-canvas pl-4 pr-3 py-2 flex items-center justify-center text-center text-[11px] text-zinc-300">
+          Open the Reverie extension panel to connect this scene to your party.
+        </div>
+      );
+    }
+
+    if (!contextToken || !link) {
+      return (
+        <div className="h-screen overflow-hidden rev-canvas pl-4 pr-3 py-2 flex items-center justify-center text-center text-[11px] text-zinc-400">
+          Select a single linked token to edit vitals.
+        </div>
+      );
+    }
+
+    const isNpcLink = link.entityKind === 'npc';
+    const entry = entityByIdMap.get(link.characterId);
+    const snapshot = vitalsByCharId.get(link.characterId);
+    const canViewDetails = !isNpcLink || isPartyLeader;
+    const canEdit =
+      Boolean(entry ? entry.canEdit : cachedEditableIds.has(link.characterId)) &&
+      (!isNpcLink || isPartyLeader);
+
+    return (
+      <div className="h-screen overflow-hidden rev-canvas pl-4 pr-3 py-2 flex flex-col justify-center gap-1.5 font-sans text-stone-100">
+        <div className="flex items-center justify-between gap-1.5 border-b rev-divider pb-1">
+          <span className="font-cinzel font-bold text-xs text-stone-100 truncate">
+            {snapshot?.name || link.characterName}
+          </span>
+          <span
+            className={`text-[9px] uppercase tracking-wider px-1.5 py-0.5 rounded shrink-0 ${
+              isNpcLink
+                ? 'bg-amber-950/70 text-amber-300 border border-amber-500/30'
+                : 'bg-zinc-800 text-zinc-300'
+            }`}
+          >
+            {isNpcLink ? 'NPC' : 'PC'}
+          </span>
+        </div>
+
+        {!canViewDetails ? (
+          <div className="text-[11px] text-zinc-400 py-1">
+            Party NPC vitals are only visible to the party leader.
+          </div>
+        ) : snapshot ? (
+          <ObrVitalBarsPreview
+            compact
+            hideDp
+            snapshot={snapshot}
+            showAp={link.showAp || snapshot.apMax > 0 || snapshot.ap > 0}
+            canEdit={canEdit}
+            onAdjust={(key, delta) =>
+              void adjustEntityVital(link.characterId, link.entityKind, key, delta)
+            }
+          />
+        ) : loadingData ? (
+          <div className="h-20" />
+        ) : (
+          <div className="text-[11px] text-zinc-400 py-1">
+            {isNpcLink
+              ? 'NPC not found in party NPC Storage.'
+              : 'Character not found in this party.'}
+          </div>
+        )}
+      </div>
+    );
+  }
 
   // Context-menu popover mode: assign party sheet/NPC to a specific token ID
   if (mode === 'assign' && queryTokenId) {
@@ -297,15 +735,34 @@ export default function ObrExtensionApp() {
         ) : (
           <div className="sheet-panel p-3.5">
             <ObrAssignPanel
+              key={targetToken.id}
               tokenName={targetToken.name}
+              defaultName={targetToken.name}
               existingLink={targetToken.link}
+              universalPosition={universalPosition}
               assignableEntities={assignableEntities}
+              accountNpcTemplates={accountNpcTemplates}
+              accountNpcSyncError={accountNpcSyncError}
+              missingNpcTable={missingNpcTable}
+              onRefreshTemplates={refreshAccountNpcTemplates}
+              existingPartyNpcNames={existingPartyNpcNames}
               isPartyLeader={isPartyLeader}
               loadingData={loadingData}
               onAssign={async (entry, options) => {
                 await assignTokenToEntity(targetToken.id, entry, options);
                 await OBR.popover.close(ASSIGN_POPOVER_ID);
               }}
+              onCreateAndAssignNpc={async (template, overrides, linkOptions) => {
+                await createAndAssignPartyNpc(targetToken.id, template, overrides, linkOptions);
+                await OBR.popover.close(ASSIGN_POPOVER_ID);
+              }}
+              onUpdateToken={
+                targetToken.link
+                  ? async () => {
+                      await handleUpdateTokenName(targetToken.id);
+                    }
+                  : undefined
+              }
               onUnlink={
                 targetToken.link
                   ? async () => {
@@ -330,13 +787,13 @@ export default function ObrExtensionApp() {
 
   return (
     <div className="min-h-screen rev-canvas flex flex-col font-sans text-stone-100">
-      {/* Sticky VTT Navigation Header */}
+      {/* Sticky Navigation Header */}
       <header className="rev-header-bar px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 sticky top-0 z-30">
         <div className="flex items-center gap-3 min-w-0">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <h1 className="font-spectral font-bold text-sm uppercase tracking-[0.2em] text-stone-100 truncate">
-                Reverie VTT
+                Reverie
               </h1>
               {linkedParty && (
                 <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-zinc-900/80 border border-zinc-700/80 text-[10px] font-semibold text-sky-200 max-w-[180px] truncate">
@@ -358,11 +815,12 @@ export default function ObrExtensionApp() {
               type="button"
               onClick={() => {
                 setInspectingChar(null);
+                setEditingNpcSheet(null);
                 setRulesView(null);
                 setActiveView('tokens');
               }}
               className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors ${
-                activeView === 'tokens' && !inspectingChar && !rulesView
+                activeView === 'tokens' && !inspectingChar && !editingNpcSheet && !rulesView
                   ? 'rev-btn-primary shadow-sm'
                   : 'text-zinc-300 hover:text-white'
               }`}
@@ -373,31 +831,17 @@ export default function ObrExtensionApp() {
               type="button"
               onClick={() => {
                 setInspectingChar(null);
+                setEditingNpcSheet(null);
                 setRulesView(null);
                 setActiveView('party');
               }}
               className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors ${
-                activeView === 'party' && !inspectingChar && !rulesView
+                activeView === 'party' && !inspectingChar && !editingNpcSheet && !rulesView
                   ? 'rev-btn-primary shadow-sm'
                   : 'text-zinc-300 hover:text-white'
               }`}
             >
               Party Workspace
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setInspectingChar(null);
-                setRulesView(null);
-                setActiveView('parties');
-              }}
-              className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors ${
-                activeView === 'parties' && !inspectingChar && !rulesView
-                  ? 'rev-btn-primary shadow-sm'
-                  : 'text-zinc-300 hover:text-white'
-              }`}
-            >
-              All Parties
             </button>
           </nav>
         </div>
@@ -433,17 +877,21 @@ export default function ObrExtensionApp() {
       </header>
 
       <main className="p-3 sm:p-4 flex flex-col gap-3 flex-1 w-full max-w-7xl mx-auto">
-        {!obrAvailable && activeView === 'tokens' && !inspectingChar && !rulesView && (
-          <div className="sheet-panel p-3 text-xs text-zinc-300 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-            <div>
-              <span className="font-bold text-sky-200">Standalone Extension Preview:</span>{' '}
-              <span className="text-zinc-400">Add custom extension manifest</span>{' '}
-              <code className="px-1.5 py-0.5 rounded bg-zinc-900 text-sky-200">
-                {`${window.location.origin}/obr-manifest.json`}
-              </code>
+        {!obrAvailable &&
+          activeView === 'tokens' &&
+          !inspectingChar &&
+          !editingNpcSheet &&
+          !rulesView && (
+            <div className="sheet-panel p-3 text-xs text-zinc-300 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <span className="font-bold text-sky-200">Standalone Extension Preview:</span>{' '}
+                <span className="text-zinc-400">Add custom extension manifest</span>{' '}
+                <code className="px-1.5 py-0.5 rounded bg-zinc-900 text-sky-200">
+                  {`${window.location.origin}/obr-manifest.json`}
+                </code>
+              </div>
             </div>
-          </div>
-        )}
+          )}
 
         {obrAvailable && (!obrReady || !sceneReady) && activeView === 'tokens' && (
           <div className="sheet-panel p-3 text-xs text-zinc-300">
@@ -454,7 +902,10 @@ export default function ObrExtensionApp() {
         )}
 
         {dataError && (
-          <div className="sheet-panel-red p-2.5 text-xs" style={{ color: 'var(--rev-accent-text)' }}>
+          <div
+            className="sheet-panel-red p-2.5 text-xs"
+            style={{ color: 'var(--rev-accent-text)' }}
+          >
             {dataError}
           </div>
         )}
@@ -547,22 +998,83 @@ export default function ObrExtensionApp() {
           </section>
         )}
 
-        {/* All Parties Dashboard View (browse/create parties, accept invites, connect to scene) */}
-        {!rulesView && !inspectingChar && activeView === 'parties' && (
-          <PartyDashboard
-            userId={user.id}
-            userEmail={user.email || ''}
-            onSelectParty={(partyId) => {
-              void handleQuickSelectParty(partyId, true);
-            }}
-          />
+        {/* Inline Full NPC Sheet Editor (opened directly inside VTT Tokens) */}
+        {!rulesView && !inspectingChar && editingNpcSheet && activeView === 'tokens' && (
+          <section className="flex flex-col gap-2">
+            <div className="sheet-panel px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingNpcSheet(null);
+                  void forceSyncAll();
+                }}
+                className="rev-btn-secondary px-2.5 py-1 text-xs font-bold"
+              >
+                ← Back to VTT Tokens
+              </button>
+              <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-400">
+                {editingNpcSheet.source === 'party'
+                  ? 'Editing Party NPC'
+                  : 'Editing Personal Account NPC'}
+              </span>
+            </div>
+            <Suspense
+              fallback={
+                <div className="sheet-panel p-10 text-center text-xs text-zinc-400">
+                  Loading NPC sheet...
+                </div>
+              }
+            >
+              <NpcEditorForm
+                key={editingNpcSheet.npc.id}
+                npc={editingNpcSheet.npc}
+                onUpdate={handleUpdateEditingNpc}
+                onSave={(draft) => void handleSaveEditingNpc(draft)}
+                savedNotice={savedNpcNotice}
+                saving={savingNpcSheet}
+                folders={
+                  editingNpcSheet.source === 'party' ? partyNpcFolders : accountNpcFolders
+                }
+                onCreateFolder={
+                  editingNpcSheet.source === 'party'
+                    ? handleCreatePartyNpcFolder
+                    : handleCreateAccountNpcFolder
+                }
+                showDefaultInstanceFolder={editingNpcSheet.source === 'account'}
+                defaultInstanceFolders={defaultInstanceFolders}
+                onCreateDefaultInstanceFolder={handleCreateDefaultInstanceFolder}
+                headerEyebrow={
+                  editingNpcSheet.source === 'party' ? 'Party NPC Sheet' : 'Account NPC Template'
+                }
+                saveLabel={
+                  editingNpcSheet.source === 'party' ? 'Save Party NPC' : 'Save Account NPC'
+                }
+                extraHeaderActions={
+                  editingNpcSheet.source === 'account' && isPartyLeader ? (
+                    <button
+                      type="button"
+                      disabled={savingNpcSheet}
+                      onClick={() => void handleAddTemplateToParty(editingNpcSheet.npc)}
+                      className="rev-btn-secondary px-3 py-2 text-xs font-bold disabled:opacity-50"
+                    >
+                      {addedToPartyNpcId === editingNpcSheet.npc.id
+                        ? 'Added to Party NPCs'
+                        : '+ Add to Party NPCs'}
+                    </button>
+                  ) : null
+                }
+              />
+            </Suspense>
+          </section>
         )}
 
         {/* Connected Party Detail Workspace (kept mounted when a party is linked for instant combat/chat/NPC sync) */}
         {!needsPartyGate && linkedParty && (
           <div
             className={
-              !rulesView && !inspectingChar && activeView === 'party' ? 'block' : 'hidden'
+              !rulesView && !inspectingChar && !editingNpcSheet && activeView === 'party'
+                ? 'block'
+                : 'hidden'
             }
           >
             <Suspense
@@ -576,7 +1088,8 @@ export default function ObrExtensionApp() {
                 partyId={linkedParty.id}
                 userId={user.id}
                 userUsername={displayUsername}
-                onBack={() => setActiveView('parties')}
+                active={!rulesView && !inspectingChar && !editingNpcSheet && activeView === 'party'}
+                onBack={() => setActiveView('tokens')}
                 onInspectCharacter={(char) => {
                   setInspectingChar({
                     id: char.id,
@@ -589,16 +1102,17 @@ export default function ObrExtensionApp() {
           </div>
         )}
 
-        {/* Party Link Gate if no party linked while on Party Workspace or VTT Tokens */}
+        {/* Party Link Gate if no party linked */}
         {!rulesView &&
           !inspectingChar &&
-          activeView !== 'parties' &&
+          !editingNpcSheet &&
           (needsPartyGate || changingParty) &&
           renderPartyConnectCard(false)}
 
         {/* VTT Tokens View */}
         {!rulesView &&
           !inspectingChar &&
+          !editingNpcSheet &&
           activeView === 'tokens' &&
           !needsPartyGate &&
           !changingParty && (
@@ -630,13 +1144,39 @@ export default function ObrExtensionApp() {
                   </div>
 
                   <div className="flex items-center gap-2 flex-wrap">
-                    <button
-                      type="button"
-                      onClick={() => setActiveView('party')}
-                      className="rev-btn-primary px-2.5 py-1 text-[11px] font-bold"
+                    <div
+                      className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border border-zinc-700/80 bg-zinc-950/60"
+                      title="Default vitals bar placement on all tokens unless overridden on a specific token"
                     >
-                      Open Party &amp; Combat Tracker
-                    </button>
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                        Bars Position
+                      </span>
+                      <div className="inline-flex rounded border border-zinc-700 overflow-hidden">
+                        <button
+                          type="button"
+                          onClick={() => void setUniversalVitalsPosition('bottom')}
+                          className={`px-2 py-0.5 text-[10px] font-bold ${
+                            universalPosition === 'bottom'
+                              ? 'bg-sky-900/60 text-sky-200'
+                              : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+                          }`}
+                        >
+                          Bottom
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void setUniversalVitalsPosition('top')}
+                          className={`px-2 py-0.5 text-[10px] font-bold border-l border-zinc-700 ${
+                            universalPosition === 'top'
+                              ? 'bg-sky-900/60 text-sky-200'
+                              : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+                          }`}
+                        >
+                          Top
+                        </button>
+                      </div>
+                    </div>
+
                     <a
                       href={buildPartyLinkUrl(window.location.origin, linkedParty.id)}
                       target="_blank"
@@ -656,19 +1196,38 @@ export default function ObrExtensionApp() {
                 </section>
               )}
 
-              {/* Inline Assign Card when configuring a token */}
+              {/* Inline Assign Card when configuring a linked token */}
               {editingToken && (
                 <section className="sheet-panel p-3 border-sky-300/40 max-w-xl w-full">
                   <ObrAssignPanel
+                    key={editingToken.id}
                     tokenName={editingToken.name}
+                    defaultName={editingToken.name}
                     existingLink={editingToken.link}
+                    universalPosition={universalPosition}
                     assignableEntities={assignableEntities}
+                    accountNpcTemplates={accountNpcTemplates}
+                    accountNpcSyncError={accountNpcSyncError}
+                    missingNpcTable={missingNpcTable}
+                    onRefreshTemplates={refreshAccountNpcTemplates}
+                    existingPartyNpcNames={existingPartyNpcNames}
                     isPartyLeader={isPartyLeader}
                     loadingData={loadingData}
                     onAssign={async (entry, options) => {
                       await assignTokenToEntity(editingToken.id, entry, options);
                       setEditingTokenId(null);
                     }}
+                    onCreateAndAssignNpc={async (template, overrides, linkOptions) => {
+                      await createAndAssignPartyNpc(editingToken.id, template, overrides, linkOptions);
+                      setEditingTokenId(null);
+                    }}
+                    onUpdateToken={
+                      editingToken.link
+                        ? async () => {
+                            await handleUpdateTokenName(editingToken.id);
+                          }
+                        : undefined
+                    }
                     onUnlink={
                       editingToken.link
                         ? async () => {
@@ -682,7 +1241,39 @@ export default function ObrExtensionApp() {
                 </section>
               )}
 
-              {!editingToken && selectedToken && (
+              {/* Direct Quick-Assign when an unlinked token is selected on the map */}
+              {!editingToken && selectedToken && !selectedToken.link && (
+                <section className="sheet-panel p-3.5 border-sky-300/40 max-w-xl w-full">
+                  <ObrAssignPanel
+                    key={selectedToken.id}
+                    tokenName={selectedToken.name}
+                    defaultName={selectedToken.name}
+                    existingLink={null}
+                    universalPosition={universalPosition}
+                    assignableEntities={assignableEntities}
+                    accountNpcTemplates={accountNpcTemplates}
+                    accountNpcSyncError={accountNpcSyncError}
+                    missingNpcTable={missingNpcTable}
+                    onRefreshTemplates={refreshAccountNpcTemplates}
+                    existingPartyNpcNames={existingPartyNpcNames}
+                    isPartyLeader={isPartyLeader}
+                    loadingData={loadingData}
+                    onAssign={async (entry, options) => {
+                      await assignTokenToEntity(selectedToken.id, entry, options);
+                    }}
+                    onCreateAndAssignNpc={async (template, overrides, linkOptions) => {
+                      await createAndAssignPartyNpc(
+                        selectedToken.id,
+                        template,
+                        overrides,
+                        linkOptions
+                      );
+                    }}
+                  />
+                </section>
+              )}
+
+              {!editingToken && selectedToken && selectedToken.link && (
                 <section className="sheet-panel p-3 flex items-center justify-between gap-2 border-sky-300/40">
                   <div className="min-w-0">
                     <div className="text-[10px] font-bold uppercase tracking-widest text-sky-300">
@@ -692,30 +1283,94 @@ export default function ObrExtensionApp() {
                       {selectedToken.name}
                     </div>
                     <div className="text-[10px] text-zinc-400 truncate">
-                      {selectedToken.link
-                        ? `Linked to ${selectedToken.link.characterName}`
-                        : 'Not assigned to a party sheet'}
+                      Linked to {selectedToken.link.characterName}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setEditingTokenId(selectedToken.id)}
-                    className="rev-btn-primary px-2.5 py-1.5 text-[11px] font-bold shrink-0"
-                  >
-                    {selectedToken.link ? 'Configure' : 'Assign Sheet'}
-                  </button>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void handleUpdateTokenName(selectedToken.id)}
+                      disabled={updatingTokenId === selectedToken.id}
+                      className="rev-btn-secondary px-2.5 py-1.5 text-[11px] font-bold disabled:opacity-50"
+                      title="Set token name and label in scene to match linked sheet/NPC"
+                    >
+                      {updatingTokenId === selectedToken.id
+                        ? 'Updating...'
+                        : updatedTokenId === selectedToken.id
+                          ? 'Updated'
+                          : 'Update Token'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditingTokenId(selectedToken.id)}
+                      className="rev-btn-primary px-2.5 py-1.5 text-[11px] font-bold shrink-0"
+                    >
+                      Configure
+                    </button>
+                  </div>
                 </section>
               )}
 
               {/* Linked Scene Tokens + Live Vitals Breakdown */}
               <section className="flex flex-col gap-2.5">
-                <div className="flex items-center justify-between px-0.5">
-                  <h2 className="font-cinzel font-bold text-xs uppercase tracking-wider text-zinc-300">
-                    Linked Tokens ({linkedTokens.length})
-                  </h2>
+                <div className="flex items-center justify-between px-0.5 gap-2 flex-wrap">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h2 className="font-cinzel font-bold text-xs uppercase tracking-wider text-zinc-300">
+                      Linked Tokens ({filteredLinkedTokens.length}
+                      {effectiveLinkedTokensFolder !== ALL_FOLDER_FILTER
+                        ? `/${linkedTokens.length}`
+                        : ''}
+                      )
+                    </h2>
+                    {linkedTokenFolders.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setLinkedTokensFolderFilter(ALL_FOLDER_FILTER)}
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold border transition-colors ${
+                            effectiveLinkedTokensFolder === ALL_FOLDER_FILTER
+                              ? 'border-sky-300/60 bg-sky-950/50 text-sky-200'
+                              : 'border-zinc-700/80 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
+                          }`}
+                        >
+                          All
+                        </button>
+                        {linkedTokenFolders.map((folder) => {
+                          const active =
+                            effectiveLinkedTokensFolder.toLowerCase() ===
+                            folder.name.toLowerCase();
+                          return (
+                            <button
+                              key={folder.name}
+                              type="button"
+                              onClick={() => setLinkedTokensFolderFilter(folder.name)}
+                              className={`px-2 py-0.5 rounded text-[10px] font-bold border transition-colors ${
+                                active
+                                  ? 'border-amber-300/60 bg-amber-950/40 text-amber-200'
+                                  : 'border-zinc-700/80 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
+                              }`}
+                            >
+                              {folder.name} ({folder.count})
+                            </button>
+                          );
+                        })}
+                        <button
+                          type="button"
+                          onClick={() => setLinkedTokensFolderFilter(UNFILED_FOLDER_FILTER)}
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold border transition-colors ${
+                            effectiveLinkedTokensFolder === UNFILED_FOLDER_FILTER
+                              ? 'border-sky-300/60 bg-sky-950/50 text-sky-200'
+                              : 'border-zinc-700/80 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
+                          }`}
+                        >
+                          Unfiled
+                        </button>
+                      </div>
+                    )}
+                  </div>
                   {sceneReady && sceneTokens.length > 0 && (
                     <span className="text-[10px] text-zinc-500">
-                      Right-click any token on map to assign · Canvas shows VG/SN + AP corner counter
+                      Right-click any linked token on map to edit vitals or assign sheets
                     </span>
                   )}
                 </div>
@@ -727,18 +1382,24 @@ export default function ObrExtensionApp() {
                     </p>
                     <p className="text-[11px] text-zinc-400 leading-relaxed">
                       Select a token on the map or right-click a token and choose{' '}
-                      <strong className="text-stone-200">Reverie: Assign Sheet</strong> to link a party character
+                      <strong className="text-stone-200">Reverie: Assign Sheet</strong> to link a
+                      party character
                       {isPartyLeader ? ' or Party NPC' : ''}.
                     </p>
                   </div>
+                ) : filteredLinkedTokens.length === 0 ? (
+                  <div className="sheet-panel p-4 text-center text-xs text-zinc-400">
+                    No linked tokens match the selected folder filter.
+                  </div>
                 ) : (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    {linkedTokens.map(({ tokenId, tokenName, link }) => {
+                    {filteredLinkedTokens.map(({ tokenId, tokenName, link }) => {
                       const isNpcLink = link.entityKind === 'npc';
                       const entry = entityByIdMap.get(link.characterId);
                       const snapshot = vitalsByCharId.get(link.characterId);
                       const canViewDetails = !isNpcLink || isPartyLeader;
                       const canEdit = Boolean(entry?.canEdit) && (!isNpcLink || isPartyLeader);
+                      const posMode = link.positionMode ?? 'default';
 
                       return (
                         <div key={tokenId} className="sheet-panel p-3 flex flex-col gap-2.5">
@@ -760,8 +1421,23 @@ export default function ObrExtensionApp() {
                               </div>
                             </div>
 
-                            <div className="flex items-center gap-1 shrink-0">
-                              {!isNpcLink && (
+                            <div className="flex items-center gap-1 shrink-0 flex-wrap justify-end">
+                              {canViewDetails && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleUpdateTokenName(tokenId)}
+                                  disabled={updatingTokenId === tokenId}
+                                  className="rev-btn-secondary px-1.5 py-1 text-[10px] font-bold disabled:opacity-50"
+                                  title="Set token name and label in scene to match linked sheet/NPC"
+                                >
+                                  {updatingTokenId === tokenId
+                                    ? 'Updating...'
+                                    : updatedTokenId === tokenId
+                                      ? 'Updated'
+                                      : 'Update Token'}
+                                </button>
+                              )}
+                              {!isNpcLink ? (
                                 <button
                                   type="button"
                                   onClick={() =>
@@ -776,6 +1452,23 @@ export default function ObrExtensionApp() {
                                 >
                                   Sheet
                                 </button>
+                              ) : (
+                                canViewDetails &&
+                                entry?.npc && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setEditingNpcSheet({
+                                        source: 'party',
+                                        npc: normalizeNpc(entry.npc!),
+                                      })
+                                    }
+                                    className="rev-btn-secondary px-1.5 py-1 text-[10px] font-bold"
+                                    title="Edit full NPC sheet"
+                                  >
+                                    NPC Sheet
+                                  </button>
+                                )
                               )}
                               {canViewDetails && (
                                 <button
@@ -783,7 +1476,7 @@ export default function ObrExtensionApp() {
                                   onClick={() => setEditingTokenId(tokenId)}
                                   className="rev-btn-secondary px-1.5 py-1 text-[10px] font-bold"
                                 >
-                                  Edit
+                                  Configure
                                 </button>
                               )}
                             </div>
@@ -812,8 +1505,8 @@ export default function ObrExtensionApp() {
 
                           {canViewDetails && (
                             <div className="flex items-center justify-between gap-2 pt-1.5 border-t rev-divider-subtle text-[10px] text-zinc-400 flex-wrap">
-                              <div className="flex items-center gap-3">
-                                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                              <div className="flex items-center gap-2.5 flex-wrap">
+                                <label className="inline-flex items-center gap-1 cursor-pointer">
                                   <input
                                     type="checkbox"
                                     checked={link.showVitals}
@@ -822,9 +1515,9 @@ export default function ObrExtensionApp() {
                                     }
                                     className="h-3 w-3 rounded accent-sky-300"
                                   />
-                                  Inside Bars ({link.position === 'top' ? 'Top' : 'Bottom'})
+                                  Inside Bars
                                 </label>
-                                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                                <label className="inline-flex items-center gap-1 cursor-pointer">
                                   <input
                                     type="checkbox"
                                     checked={link.showAp}
@@ -833,8 +1526,60 @@ export default function ObrExtensionApp() {
                                     }
                                     className="h-3 w-3 rounded accent-sky-300"
                                   />
-                                  AP Counter
+                                  AP
                                 </label>
+                                {link.showVitals && (
+                                  <div
+                                    className="inline-flex rounded border border-zinc-700 overflow-hidden"
+                                    title="Position override for this token"
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        updateTokenLinkOptions(tokenId, { positionMode: 'default' })
+                                      }
+                                      className={`px-1.5 py-0.5 text-[9px] font-bold ${
+                                        posMode === 'default'
+                                          ? 'bg-sky-900/60 text-sky-200'
+                                          : 'bg-zinc-900 text-zinc-400'
+                                      }`}
+                                    >
+                                      Universal
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        updateTokenLinkOptions(tokenId, {
+                                          positionMode: 'override',
+                                          position: 'bottom',
+                                        })
+                                      }
+                                      className={`px-1.5 py-0.5 text-[9px] font-bold border-l border-zinc-700 ${
+                                        posMode === 'override' && link.position === 'bottom'
+                                          ? 'bg-sky-900/60 text-sky-200'
+                                          : 'bg-zinc-900 text-zinc-400'
+                                      }`}
+                                    >
+                                      Bottom
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        updateTokenLinkOptions(tokenId, {
+                                          positionMode: 'override',
+                                          position: 'top',
+                                        })
+                                      }
+                                      className={`px-1.5 py-0.5 text-[9px] font-bold border-l border-zinc-700 ${
+                                        posMode === 'override' && link.position === 'top'
+                                          ? 'bg-sky-900/60 text-sky-200'
+                                          : 'bg-zinc-900 text-zinc-400'
+                                      }`}
+                                    >
+                                      Top
+                                    </button>
+                                  </div>
+                                )}
                               </div>
 
                               <button
@@ -852,6 +1597,240 @@ export default function ObrExtensionApp() {
                   </div>
                 )}
               </section>
+
+              {/* Leader NPC & Account Template Library (direct NPC Creator editing + Add to Party NPCs) */}
+              {isPartyLeader && (
+                <section className="sheet-panel p-3.5 flex flex-col gap-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b rev-divider pb-2">
+                    <div className="flex items-center gap-2">
+                      <h2 className="font-cinzel font-bold text-xs uppercase tracking-wider text-zinc-200">
+                        NPCs &amp; Account Templates
+                      </h2>
+                      <div className="inline-flex rounded-lg border border-zinc-700/80 bg-zinc-950/60 p-0.5 gap-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setNpcBrowserTab('party')}
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold transition-colors ${
+                            npcBrowserTab === 'party'
+                              ? 'rev-btn-primary'
+                              : 'text-zinc-300 hover:text-white'
+                          }`}
+                        >
+                          Party NPCs ({partyNpcEntries.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setNpcBrowserTab('account')}
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold transition-colors ${
+                            npcBrowserTab === 'account'
+                              ? 'rev-btn-primary'
+                              : 'text-zinc-300 hover:text-white'
+                          }`}
+                        >
+                          Account NPCs ({accountNpcTemplates.length})
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="search"
+                        value={npcSearch}
+                        onChange={(e) => setNpcSearch(e.target.value)}
+                        placeholder="Filter NPCs..."
+                        className="rev-input px-2.5 py-1 text-xs w-40 sm:w-52"
+                      />
+                      {npcBrowserTab === 'account' && (
+                        <button
+                          type="button"
+                          onClick={() => void refreshAccountNpcTemplates()}
+                          className="rev-btn-secondary px-2 py-1 text-[10px] font-bold"
+                        >
+                          Refresh
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <FolderBar
+                    compact
+                    folders={npcBrowserTab === 'party' ? partyNpcFolders : accountNpcFolders}
+                    totalCount={
+                      npcBrowserTab === 'party' ? partyNpcList.length : accountNpcTemplates.length
+                    }
+                    unfiledCount={
+                      npcBrowserTab === 'party' ? partyNpcUnfiledCount : accountNpcUnfiledCount
+                    }
+                    selectedFolder={
+                      npcBrowserTab === 'party'
+                        ? effectivePartyNpcFolder
+                        : effectiveAccountNpcFolder
+                    }
+                    onSelectFolder={
+                      npcBrowserTab === 'party'
+                        ? setPartyNpcFolderFilter
+                        : setAccountNpcFolderFilter
+                    }
+                    onCreateFolder={
+                      npcBrowserTab === 'party'
+                        ? handleCreatePartyNpcFolder
+                        : handleCreateAccountNpcFolder
+                    }
+                    onRenameFolder={
+                      npcBrowserTab === 'party'
+                        ? handleRenamePartyNpcFolder
+                        : handleRenameAccountNpcFolder
+                    }
+                    onDeleteFolder={
+                      npcBrowserTab === 'party'
+                        ? handleDeletePartyNpcFolder
+                        : handleDeleteAccountNpcFolder
+                    }
+                    onDropItemToFolder={
+                      npcBrowserTab === 'party'
+                        ? handleMovePartyNpcToFolder
+                        : handleMoveAccountNpcToFolder
+                    }
+                  />
+
+                  {npcBrowserTab === 'party' ? (
+                    filteredPartyNpcs.length === 0 ? (
+                      <div className="rev-inset p-4 text-center text-xs text-zinc-400">
+                        {partyNpcEntries.length === 0
+                          ? 'No Party NPCs stored in this party yet. Add templates from Account NPCs or link a token to create one.'
+                          : 'No Party NPCs match your filter.'}
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                        {filteredPartyNpcs.map((entry) => {
+                          const npc = entry.npc!;
+                          return (
+                            <div
+                              key={npc.id}
+                              {...getFolderDragProps(npc.id)}
+                              className="rev-inset px-3 py-2 flex items-center justify-between gap-2 cursor-grab active:cursor-grabbing"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="font-bold text-xs text-stone-100 truncate">
+                                    {npc.name}
+                                  </span>
+                                  {npc.folder && (
+                                    <span className="text-[9px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300 shrink-0">
+                                      {npc.folder}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[10px] text-zinc-400 truncate tabular-nums">
+                                  {npc.role || npc.className || 'Party NPC'} · T{npc.tier ?? 1} · VG{' '}
+                                  {npc.stats.vigorMax} / SN {npc.stats.strainMax}
+                                  {npc.stats.apMax > 0 ? ` / AP ${npc.stats.apMax}` : ''}
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <FolderMoveControl
+                                  value={npc.folder}
+                                  folders={partyNpcFolders}
+                                  onChange={(nextFolder) =>
+                                    void handleMovePartyNpcToFolder(npc.id, nextFolder)
+                                  }
+                                  onCreateFolder={handleCreatePartyNpcFolder}
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setEditingNpcSheet({
+                                      source: 'party',
+                                      npc: normalizeNpc(npc),
+                                    })
+                                  }
+                                  className="rev-btn-secondary px-2.5 py-1 text-[10px] font-bold shrink-0"
+                                >
+                                  Edit NPC
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )
+                  ) : filteredAccountTemplates.length === 0 ? (
+                    <div className="rev-inset p-4 text-center text-xs text-zinc-400">
+                      {accountNpcTemplates.length === 0
+                        ? 'No personal NPCs in your NPC Creator yet.'
+                        : 'No Account NPCs match your filter.'}
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                      {filteredAccountTemplates.map((tpl) => {
+                        const normalized = normalizeNpc(tpl);
+                        const wasAdded = addedToPartyNpcId === tpl.id;
+                        return (
+                          <div
+                            key={tpl.id}
+                            {...getFolderDragProps(tpl.id)}
+                            className="rev-inset px-3 py-2 flex items-center justify-between gap-2 cursor-grab active:cursor-grabbing"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5">
+                                <span className="font-bold text-xs text-stone-100 truncate">
+                                  {normalized.name}
+                                </span>
+                                {normalized.folder && (
+                                  <span className="text-[9px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300 shrink-0">
+                                    {normalized.folder}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[10px] text-zinc-400 truncate tabular-nums">
+                                {normalized.role || normalized.className || 'Template'} · T
+                                {normalized.tier ?? 1} · VG {normalized.stats.vigorMax} / SN{' '}
+                                {normalized.stats.strainMax}
+                                {normalized.stats.apMax > 0
+                                  ? ` / AP ${normalized.stats.apMax}`
+                                  : ''}
+                                {normalized.defaultInstanceFolder
+                                  ? ` · → ${normalized.defaultInstanceFolder}`
+                                  : ''}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <FolderMoveControl
+                                value={normalized.folder}
+                                folders={accountNpcFolders}
+                                onChange={(nextFolder) =>
+                                  void handleMoveAccountNpcToFolder(tpl.id, nextFolder)
+                                }
+                                onCreateFolder={handleCreateAccountNpcFolder}
+                              />
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setEditingNpcSheet({
+                                    source: 'account',
+                                    npc: normalized,
+                                  })
+                                }
+                                className="rev-btn-secondary px-2 py-1 text-[10px] font-bold"
+                              >
+                                Edit NPC
+                              </button>
+                              <button
+                                type="button"
+                                disabled={savingNpcSheet}
+                                onClick={() => void handleAddTemplateToParty(normalized)}
+                                className="rev-btn-primary px-2 py-1 text-[10px] font-bold disabled:opacity-50"
+                              >
+                                {wasAdded ? 'Added!' : 'Add to Party NPCs'}
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </section>
+              )}
             </div>
           )}
       </main>

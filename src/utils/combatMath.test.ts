@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import type { Combatant } from '../types';
-import { calculateCombatAttackModifiers, isOffTurnCombatAbility } from './combatMath';
+import {
+  DEFAULT_BASIC_COMBAT_ABILITIES,
+  buildCombatantFromNpc,
+  calculateCombatAttackModifiers,
+  getBasicCombatAbilities,
+  isOffTurnCombatAbility,
+} from './combatMath';
+import { createBlankNpc, createPartyNpc } from './npcStorage';
 
 describe('combat attack modifier totals', () => {
   it('allows only instant and reaction speeds outside the active actor turn', () => {
@@ -50,5 +57,38 @@ describe('combat attack modifier totals', () => {
     });
 
     expect(modifiers.totalAccMod).toBe(1);
+  });
+});
+
+describe('NPC basic abilities', () => {
+  it('populates every NPC combatant with all 7 Basic abilities instead of a generic Strike/Standard Attack', () => {
+    const npc = createBlankNpc();
+    const combatant = buildCombatantFromNpc(npc, 'enemy');
+    const basicNames = combatant.abilities
+      .filter((ab) => ab.sourceKind === 'basic')
+      .map((ab) => ab.name);
+
+    expect(getBasicCombatAbilities()).toHaveLength(DEFAULT_BASIC_COMBAT_ABILITIES.length);
+    expect(basicNames).toEqual([
+      'Cautious Attack',
+      'Reckless Attack',
+      'Dodge',
+      'Brace',
+      'Reload/Switch',
+      'Interact/Consumable',
+      'Dash',
+    ]);
+    expect(basicNames).not.toContain('Strike');
+    expect(basicNames).not.toContain('Standard Attack');
+  });
+
+  it('links sourceNpcId only for persistent Party NPC Storage instances and omits it for personal templates', () => {
+    const personalTemplate = { ...createBlankNpc(), id: 'tpl-1', name: 'Goblin Scout' };
+    const quickCombatant = buildCombatantFromNpc(personalTemplate, 'enemy');
+    expect(quickCombatant.sourceNpcId).toBeUndefined();
+
+    const partyNpc = createPartyNpc('party-1', { name: 'Sir Garrick' });
+    const linkedCombatant = buildCombatantFromNpc(partyNpc, 'ally');
+    expect(linkedCombatant.sourceNpcId).toBe(partyNpc.id);
   });
 });

@@ -1,6 +1,7 @@
 import type { Character, CustomNpc } from '../types';
 
 export type VitalsBarPosition = 'bottom' | 'top';
+export type VitalsPositionMode = 'default' | 'override';
 export type TokenEntityKind = 'character' | 'npc';
 
 export type TokenCharacterLink = {
@@ -11,14 +12,38 @@ export type TokenCharacterLink = {
   showVitals: boolean;
   showAp: boolean;
   position: VitalsBarPosition;
+  positionMode?: VitalsPositionMode;
   updatedAt: string;
 };
 
 export type VitalKind = 'vigor' | 'strain' | 'dp' | 'ap';
 
+export type CombatTokenOutline = 'none' | 'active' | 'pending';
+
+export type VitalBarAttachmentPart =
+  | 'backdrop'
+  | 'unfilled'
+  | 'fill'
+  | 'label'
+  | 'value'
+  | 'ap_badge'
+  | 'ap_text'
+  | 'combat_outline';
+
+export type VitalBarAttachmentSlot =
+  | 'backdrop'
+  | 'unfilled'
+  | 'fill_primary'
+  | 'fill_secondary'
+  | 'value'
+  | 'ap_badge'
+  | 'ap_text'
+  | 'combat_outline';
+
 export type VitalBarAttachmentMeta = {
   tokenId: string;
-  part: 'backdrop' | 'unfilled' | 'fill' | 'label' | 'value' | 'ap_badge' | 'ap_text';
+  part: VitalBarAttachmentPart;
+  slot?: VitalBarAttachmentSlot;
   vitalKey?: VitalKind;
   fillColor?: string;
   signature?: string;

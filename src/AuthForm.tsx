@@ -24,7 +24,13 @@ function PasswordToggleButton({
   );
 }
 
-export default function AuthForm() {
+export default function AuthForm({
+  compact = false,
+  subtitle = 'Companion',
+}: {
+  compact?: boolean;
+  subtitle?: string;
+} = {}) {
   const [email, setEmail] = useState('');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -131,25 +137,49 @@ export default function AuthForm() {
   }
 
   return (
-    <div className="min-h-screen rev-canvas flex flex-col items-center justify-center p-4 font-sans">
-      <div className="w-full max-w-md animate-in fade-in zoom-in-95 duration-300">
+    <div
+      className={
+        compact
+          ? 'p-4 flex flex-col gap-4 font-sans'
+          : 'min-h-screen rev-canvas flex flex-col items-center justify-center p-4 font-sans'
+      }
+    >
+      <div className={compact ? 'w-full' : 'w-full max-w-md animate-in fade-in zoom-in-95 duration-300'}>
         {/* Header */}
-        <div className="text-center mb-10">
+        <div className={compact ? 'text-center pt-1 mb-4' : 'text-center mb-10'}>
           <h1
-            className="text-4xl sm:text-5xl font-spectral uppercase mb-3 tracking-[0.35em]"
+            className={
+              compact
+                ? 'text-xl font-spectral uppercase tracking-[0.28em]'
+                : 'text-4xl sm:text-5xl font-spectral uppercase mb-3 tracking-[0.35em]'
+            }
             style={{ color: 'var(--rev-text-bright)' }}
           >
             Reverie
           </h1>
-          <p className="text-xs font-bold uppercase tracking-[0.4em]" style={{ color: 'var(--rev-text-faint)' }}>
-            Companion
+          <p
+            className={
+              compact
+                ? 'text-[10px] font-bold uppercase tracking-[0.35em] mt-1'
+                : 'text-xs font-bold uppercase tracking-[0.4em]'
+            }
+            style={{ color: 'var(--rev-text-faint)' }}
+          >
+            {subtitle}
           </p>
         </div>
 
         {/* Form Panel */}
         <div className="sheet-panel shadow-sm overflow-hidden">
-          <div className="p-8 flex flex-col gap-5">
-            <h2 className="text-xl font-bold border-b rev-divider pb-3 mb-2" style={{ color: 'var(--rev-text)' }}>
+          <div className={compact ? 'p-4 flex flex-col gap-3' : 'p-8 flex flex-col gap-5'}>
+            <h2
+              className={
+                compact
+                  ? 'text-base font-bold border-b rev-divider pb-2'
+                  : 'text-xl font-bold border-b rev-divider pb-3 mb-2'
+              }
+              style={{ color: 'var(--rev-text)' }}
+            >
               {mode === 'signup'
                 ? 'Create an Account'
                 : mode === 'forgot'

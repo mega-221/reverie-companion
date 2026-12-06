@@ -18,18 +18,23 @@ import { useConfirm } from '../sheet/ConfirmDialog';
 import { KeywordText } from '../common/KeywordText';
 import { SpeedTagPills } from '../common/SpeedTagPills';
 import { Tooltip, getSpeedData, getTypeStyle } from '../sheet/utils';
+import { apMax, vigorMax } from '../../calc';
 import CompactVitalMeter from './CompactVitalMeter';
 import {
   ensureNpcTrackers,
   loadNpcs,
   loadPartyNpcs,
-  mergeNpcLists,
+  subscribeAccountNpcTemplates,
   syncLoadNpcsFromCloud,
   syncLoadPartyNpcsFromCloud,
   syncUpsertPartyNpcToCloud,
 } from '../../utils/npcStorage';
 import { safeCharacterData, saveAndMirrorCharacter } from '../../utils/characterSync';
-import { apMax, dpMax, strainMax, vigorMax } from '../../calc';
+import {
+  applyVitalTrackerDelta,
+  buildCharacterVitalsPayload,
+  buildNpcVitalsPayload,
+} from '../../utils/vitalMath';
 import { useBodyScrollLock } from '../../hooks/useBodyScrollLock';
 import { useEscapeKey } from '../../hooks/useEscapeKey';
 import {
@@ -45,6 +50,7 @@ import {
   buildCombatantFromCharacter,
   buildCombatantFromNpc,
   calculateCombatAttackModifiers,
+  getBasicCombatAbilities,
   getEffectiveEva,
   isOffTurnCombatAbility,
   parseAbilityAcpCost,
@@ -147,6 +153,9 @@ export default function CombatTracker({
   partyChat,
   onPartyChatTabChange,
   incomingCombatSync,
+  incomingVitals,
+  incomingNpcVitals,
+  partyNpcsSyncSignal = 0,
   onBroadcastCombat,
   onSyncCharacterUpdate,
   onBroadcastVitals,
@@ -160,10 +169,14 @@ export default function CombatTracker({
   partyChat: ReactNode;
   onPartyChatTabChange: (tab: 'chat' | 'log') => void;
   incomingCombatSync: CombatEncounterState | null;
+  incomingVitals?: PartyVitalsSyncPayload | null;
+  incomingNpcVitals?: PartyNpcVitalsSyncPayload | null;
+  partyNpcsSyncSignal?: number;
   onBroadcastCombat: (state: CombatEncounterState) => void;
   onSyncCharacterUpdate: (char: Character) => void;
   onBroadcastVitals: (payload: PartyVitalsSyncPayload) => void;
   onBroadcastNpcVitals?: (payload: PartyNpcVitalsSyncPayload) => void;
+  onBroadcastNpcsChanged?: () => void;
 }) {
   const { getEntryByName, getAbilities } = useCompendium();
   const { askConfirm, confirmDialog } = useConfirm();
@@ -180,12 +193,15 @@ export default function CombatTracker({
     return createInitialCombatEncounter();
   });
 
-  // Setup state
-  const [savedNpcs, setSavedNpcs] = useState<CustomNpc[]>(() => loadNpcs(userId));
+  // Setup state: separate Party NPC Storage instances (selected as themselves) from temporary Personal Template quick-adds
+  const [partyNpcs, setPartyNpcs] = useState<CustomNpc[]>(() => (isLeader ? loadPartyNpcs(partyId) : []));
+  const [personalNpcs, setPersonalNpcs] = useState<CustomNpc[]>(() => loadNpcs(userId));
   const [selectedPcIds, setSelectedPcIds] = useState<Set<string>>(
     () => new Set(sharedChars.map((s) => s.character_id))
   );
   const [pcSideOverrides, setPcSideOverrides] = useState<Record<string, CombatantSide>>({});
+  const [selectedPartyNpcIds, setSelectedPartyNpcIds] = useState<Set<string>>(() => new Set());
+  const [partyNpcSideOverrides, setPartyNpcSideOverrides] = useState<Record<string, CombatantSide>>({});
   const [stagedNpcs, setStagedNpcs] = useState<{ npc: CustomNpc; side: CombatantSide; count: number }[]>([]);
   const [npcAddSide, setNpcAddSide] = useState<Record<string, CombatantSide>>({});
   const [npcAddCount, setNpcAddCount] = useState<Record<string, number>>({});
@@ -244,24 +260,148 @@ export default function CombatTracker({
 
   useEffect(() => {
     let cancelled = false;
-    const localPersonal = loadNpcs(userId);
-    const localParty = isLeader ? loadPartyNpcs(partyId) : [];
-    setSavedNpcs(isLeader ? mergeNpcLists(localParty, localPersonal) : localPersonal);
+    setPersonalNpcs(loadNpcs(userId));
+    setPartyNpcs(isLeader ? loadPartyNpcs(partyId) : []);
 
     Promise.all([
       syncLoadNpcsFromCloud(userId),
       isLeader ? syncLoadPartyNpcsFromCloud(userId, partyId) : Promise.resolve({ npcs: [] as CustomNpc[] }),
     ]).then(([personalRes, partyRes]) => {
-      if (!cancelled) {
-        setSavedNpcs(
-          isLeader ? mergeNpcLists(partyRes.npcs, personalRes.npcs) : personalRes.npcs
-        );
-      }
+      if (cancelled) return;
+      setPersonalNpcs(personalRes.npcs);
+      setPartyNpcs(isLeader ? partyRes.npcs : []);
     });
+
+    const unsubTemplates = subscribeAccountNpcTemplates(userId, (npcs) => {
+      if (!cancelled) setPersonalNpcs(npcs);
+    });
+
     return () => {
       cancelled = true;
+      unsubTemplates();
     };
-  }, [userId, partyId, isLeader]);
+  }, [userId, partyId, isLeader, partyNpcsSyncSignal]);
+
+  // Apply external PC vitals updates (from CharacterSheet or Owlbear) to active encounter
+  useEffect(() => {
+    if (!incomingVitals?.character_id) return;
+    setEncounter((prev) => {
+      let changed = false;
+      const nextCombatants = prev.combatants.map((c) => {
+        if (c.kind !== 'pc' || c.sourceCharacterId !== incomingVitals.character_id) return c;
+        const nextVMax = Math.max(1, incomingVitals.vigorMax);
+        const nextSMax = Math.max(1, incomingVitals.strainMax);
+        const nextDMax = Math.max(0, incomingVitals.dpMax);
+        const nextAMax = Math.max(0, incomingVitals.apMax);
+        const nextTmv = Math.max(0, incomingVitals.tvg ?? Math.max(0, incomingVitals.vigor - nextVMax));
+        const nextVigor = Math.min(nextVMax, incomingVitals.vigor);
+        if (
+          c.vigor === nextVigor &&
+          c.tmv === nextTmv &&
+          c.strain === incomingVitals.strain &&
+          c.dp === incomingVitals.dp &&
+          c.ap === incomingVitals.ap &&
+          c.vigorMax === nextVMax &&
+          c.strainMax === nextSMax &&
+          c.dpMax === nextDMax &&
+          c.apMax === nextAMax
+        ) {
+          return c;
+        }
+        changed = true;
+        return {
+          ...c,
+          name: incomingVitals.name || c.name,
+          vigor: nextVigor,
+          tmv: nextTmv,
+          vigorMax: nextVMax,
+          strain: incomingVitals.strain,
+          strainMax: nextSMax,
+          dp: incomingVitals.dp,
+          dpMax: nextDMax,
+          ap: incomingVitals.ap,
+          apMax: nextAMax,
+        };
+      });
+      if (!changed) return prev;
+      const next = { ...prev, combatants: nextCombatants };
+      try {
+        window.localStorage.setItem(getCombatStorageKey(partyId), JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, [incomingVitals, partyId]);
+
+  // Apply external Party NPC vitals updates (from Party NPC Storage or Owlbear) to active encounter & local NPC state
+  useEffect(() => {
+    if (!incomingNpcVitals?.npc_id || incomingNpcVitals.party_id !== partyId) return;
+    setPartyNpcs((prev) =>
+      prev.map((n) => {
+        if (n.id !== incomingNpcVitals.npc_id) return n;
+        return ensureNpcTrackers({
+          ...n,
+          name: incomingNpcVitals.name || n.name,
+          stats: {
+            ...n.stats,
+            vigorMax: Math.max(1, incomingNpcVitals.vigorMax),
+            strainMax: Math.max(1, incomingNpcVitals.strainMax),
+            dpMax: Math.max(0, incomingNpcVitals.dpMax),
+            apMax: Math.max(0, incomingNpcVitals.apMax),
+          },
+          trackers: {
+            vigor: incomingNpcVitals.vigor,
+            tvg: Math.max(0, incomingNpcVitals.tvg ?? 0),
+            strain: incomingNpcVitals.strain,
+            dp: incomingNpcVitals.dp,
+            ap: incomingNpcVitals.ap,
+          },
+          updatedAt: incomingNpcVitals.updated_at || new Date().toISOString(),
+        });
+      })
+    );
+    setEncounter((prev) => {
+      let changed = false;
+      const nextCombatants = prev.combatants.map((c) => {
+        if (c.kind !== 'npc' || c.sourceNpcId !== incomingNpcVitals.npc_id) return c;
+        const nextVMax = Math.max(1, incomingNpcVitals.vigorMax);
+        const nextTmv = Math.max(0, incomingNpcVitals.tvg ?? 0);
+        const nextVigor = Math.min(nextVMax, incomingNpcVitals.vigor);
+        if (
+          c.vigor === nextVigor &&
+          c.tmv === nextTmv &&
+          c.strain === incomingNpcVitals.strain &&
+          c.dp === incomingNpcVitals.dp &&
+          c.ap === incomingNpcVitals.ap
+        ) {
+          return c;
+        }
+        changed = true;
+        return {
+          ...c,
+          name: incomingNpcVitals.name || c.name,
+          vigor: nextVigor,
+          tmv: nextTmv,
+          vigorMax: nextVMax,
+          strain: incomingNpcVitals.strain,
+          strainMax: Math.max(1, incomingNpcVitals.strainMax),
+          dp: incomingNpcVitals.dp,
+          dpMax: Math.max(0, incomingNpcVitals.dpMax),
+          ap: incomingNpcVitals.ap,
+          apMax: Math.max(0, incomingNpcVitals.apMax),
+        };
+      });
+      if (!changed) return prev;
+      const next = { ...prev, combatants: nextCombatants };
+      try {
+        window.localStorage.setItem(getCombatStorageKey(partyId), JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, [incomingNpcVitals, partyId]);
 
   // Keep default checked PCs updated when sharedChars first loads
   useEffect(() => {
@@ -278,6 +418,11 @@ export default function CombatTracker({
       };
       try {
         window.localStorage.setItem(getCombatStorageKey(partyId), JSON.stringify(next));
+        window.dispatchEvent(
+          new CustomEvent('reverie:combat-local-update', {
+            detail: { partyId, encounter: next },
+          })
+        );
       } catch {
         // ignore
       }
@@ -291,7 +436,7 @@ export default function CombatTracker({
   // Persist PC or Party NPC vital/AP changes to Supabase + broadcast vitals
   const syncPcStatsToDb = async (c: Combatant, updates: { vigor?: number; tmv?: number; strain?: number; dp?: number; ap?: number }) => {
     if (c.kind === 'npc' && c.sourceNpcId && isLeader) {
-      const partyNpc = savedNpcs.find((n) => n.id === c.sourceNpcId && n.partyId === partyId);
+      const partyNpc = partyNpcs.find((n) => n.id === c.sourceNpcId);
       if (!partyNpc) return;
       const ensured = ensureNpcTrackers(partyNpc);
       const nextTrackers = {
@@ -304,26 +449,13 @@ export default function CombatTracker({
       const updatedAt = new Date().toISOString();
       const updatedNpc: CustomNpc = {
         ...ensured,
+        partyId,
         trackers: nextTrackers,
         updatedAt,
       };
-      setSavedNpcs((prev) => prev.map((n) => (n.id === updatedNpc.id ? updatedNpc : n)));
+      setPartyNpcs((prev) => prev.map((n) => (n.id === updatedNpc.id ? updatedNpc : n)));
       await syncUpsertPartyNpcToCloud(userId, partyId, updatedNpc);
-      onBroadcastNpcVitals?.({
-        npc_id: updatedNpc.id,
-        party_id: partyId,
-        name: updatedNpc.name,
-        vigor: nextTrackers.vigor,
-        tvg: nextTrackers.tvg,
-        vigorMax: updatedNpc.stats.vigorMax,
-        strain: nextTrackers.strain,
-        strainMax: Math.max(1, updatedNpc.stats.strainMax),
-        dp: nextTrackers.dp,
-        dpMax: Math.max(0, updatedNpc.stats.dpMax),
-        ap: nextTrackers.ap,
-        apMax: Math.max(0, updatedNpc.stats.apMax),
-        updated_at: updatedAt,
-      });
+      onBroadcastNpcVitals?.(buildNpcVitalsPayload(partyId, updatedNpc));
       return;
     }
 
@@ -358,28 +490,21 @@ export default function CombatTracker({
     });
 
     if (!error) {
-      onSyncCharacterUpdate({ ...entry.character, data: nextData, updated_at: updatedAt });
-      onBroadcastVitals({
-        character_id: entry.character.id,
-        name: entry.character.name,
-        vigor: nextVigor,
-        tvg: Math.max(0, nextTmv),
-        vigorMax: vigorMax(nextData),
-        strain: nextStrain,
-        strainMax: strainMax(nextData),
-        dp: nextDp,
-        dpMax: dpMax(nextData),
-        ap: nextAp,
-        apMax: apMax(nextData, getEntryByName),
-        updated_at: updatedAt,
-      });
+      const updatedChar = { ...entry.character, data: nextData, updated_at: updatedAt };
+      onSyncCharacterUpdate(updatedChar);
+      onBroadcastVitals(buildCharacterVitalsPayload(updatedChar, getEntryByName, updatedAt));
     }
   };
 
-  const handleStageNpc = (npc: CustomNpc) => {
+  const handleStageQuickTemplate = (npc: CustomNpc) => {
     const side = npcAddSide[npc.id] || 'enemy';
     const count = Math.max(1, Math.min(20, npcAddCount[npc.id] || 1));
-    setStagedNpcs((prev) => [...prev, { npc, side, count }]);
+    // Personal templates are always staged as temporary encounter-only combatants (never linked to Party NPC Storage)
+    const stagedTarget: CustomNpc = {
+      ...npc,
+      partyId: undefined,
+    };
+    setStagedNpcs((prev) => [...prev, { npc: stagedTarget, side, count }]);
   };
 
   const handleAddQuickCombatant = (e: React.FormEvent) => {
@@ -413,19 +538,7 @@ export default function CombatTracker({
       skills: {},
       convictions: [],
       failings: [],
-      abilities: [
-        {
-          id: `qab-${Date.now()}`,
-          name: 'Strike',
-          type: 'attack',
-          speed: '>>',
-          range: 'Adjacent',
-          snCost: 0,
-          acc: '+0',
-          dmg: '+0',
-          effect: 'Basic weapon or natural attack.',
-        },
-      ],
+      abilities: [],
       items: [
         {
           id: `qit-${Date.now()}`,
@@ -442,7 +555,7 @@ export default function CombatTracker({
     };
 
     if (encounter.active) {
-      const created = buildCombatantFromNpc(adhocNpc, quickSide, adhocNpc.name);
+      const created = buildCombatantFromNpc(adhocNpc, quickSide, adhocNpc.name, getAbilities);
       commitEncounter((prev) => ({
         ...prev,
         combatants: [...prev.combatants, created],
@@ -464,20 +577,39 @@ export default function CombatTracker({
     }
   };
 
+  const selectedPartyNpcCount = isLeader
+    ? partyNpcs.filter((n) => selectedPartyNpcIds.has(n.id)).length
+    : 0;
+
   const handleStartCombat = () => {
     const pcCombatants: Combatant[] = sharedChars
       .filter((s) => selectedPcIds.has(s.character_id))
       .map((s) => buildCombatantFromCharacter(s.character, pcSideOverrides[s.character_id] || 'ally', getEntryByName, getAbilities));
 
+    const partyNpcCombatants: Combatant[] = isLeader
+      ? partyNpcs
+          .filter((npc) => selectedPartyNpcIds.has(npc.id))
+          .map((npc) =>
+            buildCombatantFromNpc(
+              npc,
+              partyNpcSideOverrides[npc.id] || 'enemy',
+              undefined,
+              getAbilities
+            )
+          )
+      : [];
+
     const npcCombatants: Combatant[] = [];
     for (const item of stagedNpcs) {
       for (let i = 0; i < item.count; i++) {
         const displayName = item.count > 1 ? `${item.npc.name} #${i + 1}` : item.npc.name;
-        npcCombatants.push(buildCombatantFromNpc(item.npc, item.side, displayName));
+        npcCombatants.push(
+          buildCombatantFromNpc({ ...item.npc, partyId: undefined }, item.side, displayName, getAbilities)
+        );
       }
     }
 
-    const all = [...pcCombatants, ...npcCombatants];
+    const all = [...pcCombatants, ...partyNpcCombatants, ...npcCombatants];
     if (all.length === 0) return;
 
     setExpandedIds(new Set());
@@ -580,6 +712,7 @@ export default function CombatTracker({
 
     commitEncounter(() => createInitialCombatEncounter());
     setStagedNpcs([]);
+    setSelectedPartyNpcIds(new Set());
   };
 
   const toggleExpand = (id: string) => {
@@ -597,40 +730,55 @@ export default function CombatTracker({
     delta: number,
     adjustTvg = false
   ) => {
-    let nextVal = 0;
-    let nextVigor = combatant.vigor;
-    let nextTvg = combatant.tmv;
-    if (field === 'vigor') {
-      if (adjustTvg) {
-        nextTvg = Math.max(0, combatant.tmv + delta);
-        nextVal = nextTvg;
-      } else {
-        const absorbed = delta < 0 ? Math.min(combatant.tmv, -delta) : 0;
-        nextTvg = combatant.tmv - absorbed;
-        nextVigor = Math.max(
-          -combatant.vigorMax,
-          Math.min(combatant.vigorMax, combatant.vigor + delta + absorbed)
-        );
-        nextVal = nextVigor;
-      }
-    } else if (field === 'strain') nextVal = Math.max(0, combatant.strain + delta);
-    else if (field === 'dp') nextVal = Math.max(0, combatant.dp + delta);
-    else if (field === 'ap') nextVal = Math.max(0, combatant.ap + delta);
+    const key = field === 'vigor' && adjustTvg ? 'tvg' : field;
+    const outcome = applyVitalTrackerDelta(
+      {
+        vigor: combatant.vigor,
+        tvg: combatant.tmv,
+        strain: combatant.strain,
+        dp: combatant.dp,
+        ap: combatant.ap,
+      },
+      {
+        vigorMax: combatant.vigorMax,
+        strainMax: Math.max(1, combatant.strainMax),
+        dpMax: combatant.dpMax,
+      },
+      key,
+      delta
+    );
 
-    const updates = field === 'vigor'
-      ? adjustTvg
-        ? { tmv: nextTvg }
-        : { vigor: nextVigor, tmv: nextTvg }
-      : { [field]: nextVal };
+    const updates = {
+      vigor: outcome.vigor,
+      tmv: outcome.tvg,
+      strain: outcome.strain,
+      dp: outcome.dp,
+      ap: outcome.ap,
+    };
+
     commitEncounter((prev) => ({
       ...prev,
       combatants: prev.combatants.map((c) =>
         c.id === combatant.id ? { ...c, ...updates } : c
       ),
+      ...(outcome.triggeredStrainOverload
+        ? {
+            logs: [
+              {
+                id: `log-overload-${Date.now()}`,
+                round: prev.round,
+                text: `${combatant.name} suffered Strain Overload!`,
+                tone: 'damage' as const,
+                createdAt: new Date().toISOString(),
+              },
+              ...prev.logs,
+            ].slice(0, 60),
+          }
+        : {}),
     }));
 
-    if (combatant.kind === 'pc') {
-      syncPcStatsToDb(combatant, updates);
+    if (combatant.kind === 'pc' || (combatant.kind === 'npc' && combatant.sourceNpcId && isLeader)) {
+      void syncPcStatsToDb(combatant, updates);
     }
   };
 
@@ -716,7 +864,26 @@ export default function CombatTracker({
     const nextAcp = cost.isReaction
       ? combatant.acpRemaining
       : Math.max(0, combatant.acpRemaining - cost.acp);
-    const nextStrain = combatant.strain + Math.max(0, ab.snCost || 0);
+    const snDelta = Math.max(0, ab.snCost || 0);
+    const strainOutcome =
+      snDelta > 0
+        ? applyVitalTrackerDelta(
+            {
+              vigor: combatant.vigor,
+              tvg: combatant.tmv,
+              strain: combatant.strain,
+              dp: combatant.dp,
+              ap: combatant.ap,
+            },
+            {
+              vigorMax: combatant.vigorMax,
+              strainMax: Math.max(1, combatant.strainMax),
+              dpMax: combatant.dpMax,
+            },
+            'strain',
+            snDelta
+          )
+        : null;
 
     commitEncounter((prev) => ({
       ...prev,
@@ -728,7 +895,13 @@ export default function CombatTracker({
               reactionsRemaining: cost.isReaction
                 ? Math.max(0, c.reactionsRemaining - 1)
                 : c.reactionsRemaining,
-              strain: nextStrain,
+              ...(strainOutcome
+                ? {
+                    vigor: strainOutcome.vigor,
+                    tmv: strainOutcome.tvg,
+                    strain: strainOutcome.strain,
+                  }
+                : {}),
             }
           : c
       ),
@@ -736,21 +909,35 @@ export default function CombatTracker({
         {
           id: `log-ab-${Date.now()}`,
           round: prev.round,
-          text: `${combatant.name} used ${ab.name}${ab.snCost > 0 ? ` (${ab.snCost} SN)` : ''}.`,
-          tone: 'info' as const,
+          text: `${combatant.name} used ${ab.name}${ab.snCost > 0 ? ` (${ab.snCost} SN)` : ''}${
+            strainOutcome?.triggeredStrainOverload ? ' — Strain Overload!' : ''
+          }.`,
+          tone: strainOutcome?.triggeredStrainOverload ? ('damage' as const) : ('info' as const),
           createdAt: new Date().toISOString(),
         },
         ...prev.logs,
       ],
     }));
 
-    if (combatant.kind === 'pc' && ab.snCost > 0) {
-      syncPcStatsToDb(combatant, { strain: nextStrain });
+    if (
+      strainOutcome &&
+      (combatant.kind === 'pc' || (combatant.kind === 'npc' && combatant.sourceNpcId && isLeader))
+    ) {
+      void syncPcStatsToDb(combatant, {
+        vigor: strainOutcome.vigor,
+        tmv: strainOutcome.tvg,
+        strain: strainOutcome.strain,
+      });
     }
   };
 
   const openAttackResolver = (attacker: Combatant, ability: CombatAbility | null) => {
-    if (ability ? !canUseCombatAbility(attacker, ability) : encounter.activeCombatantId !== attacker.id) {
+    const resolvedAbility =
+      ability ||
+      attacker.abilities.find((a) => a.type === 'attack') ||
+      getBasicCombatAbilities(getAbilities).find((a) => a.type === 'attack') ||
+      null;
+    if (resolvedAbility ? !canUseCombatAbility(attacker, resolvedAbility) : encounter.activeCombatantId !== attacker.id) {
       return;
     }
     const weapons = attacker.equipmentList.filter(
@@ -760,12 +947,12 @@ export default function CombatTracker({
     const oppositeTargets = encounter.combatants.filter((c) => c.side !== attacker.side && c.vigor > -c.vigorMax);
     const defaultTarget = oppositeTargets[0]?.id ? [oppositeTargets[0].id] : [];
     const isRanged = /ranged|bow|crossbow|firearm|sling|thrown|close|medium|long/i.test(
-      `${ability?.range || ''} ${defaultWeapon?.range || ''}`
+      `${resolvedAbility?.range || ''} ${defaultWeapon?.range || ''}`
     );
 
     setAttackModal({
       attackerId: attacker.id,
-      ability,
+      ability: resolvedAbility,
       weaponId: defaultWeapon?.id || 'unarmed',
       targetIds: defaultTarget,
       flanking: 0,
@@ -889,10 +1076,29 @@ export default function CombatTracker({
     const nextAcp = cost.isReaction
       ? attacker.acpRemaining
       : Math.max(0, attacker.acpRemaining - cost.acp);
-    const nextStrain = attacker.strain + Math.max(0, attackModal.ability?.snCost || 0);
+    const snDelta = Math.max(0, attackModal.ability?.snCost || 0);
+    const attackerStrainOutcome =
+      snDelta > 0
+        ? applyVitalTrackerDelta(
+            {
+              vigor: attacker.vigor,
+              tvg: attacker.tmv,
+              strain: attacker.strain,
+              dp: attacker.dp,
+              ap: attacker.ap,
+            },
+            {
+              vigorMax: attacker.vigorMax,
+              strainMax: Math.max(1, attacker.strainMax),
+              dpMax: attacker.dpMax,
+            },
+            'strain',
+            snDelta
+          )
+        : null;
 
     const outcomeByTargetId = new Map(res.outcomes.map((o) => [o.targetId, o]));
-    const updatedPcs: { combatant: Combatant; updates: { vigor?: number; tmv?: number; strain?: number; ap?: number } }[] = [];
+    const updatedEntities: { combatant: Combatant; updates: { vigor?: number; tmv?: number; strain?: number; ap?: number } }[] = [];
 
     commitEncounter((prev) => {
       const nextCombatants = prev.combatants.map((c) => {
@@ -903,10 +1109,26 @@ export default function CombatTracker({
             reactionsRemaining: cost.isReaction
               ? Math.max(0, c.reactionsRemaining - 1)
               : c.reactionsRemaining,
-            strain: nextStrain,
+            ...(attackerStrainOutcome
+              ? {
+                  vigor: attackerStrainOutcome.vigor,
+                  tmv: attackerStrainOutcome.tvg,
+                  strain: attackerStrainOutcome.strain,
+                }
+              : {}),
           };
-          if (c.kind === 'pc' && (attackModal.ability?.snCost || 0) > 0) {
-            updatedPcs.push({ combatant: c, updates: { strain: nextStrain } });
+          if (
+            attackerStrainOutcome &&
+            (c.kind === 'pc' || (c.kind === 'npc' && c.sourceNpcId && isLeader))
+          ) {
+            updatedEntities.push({
+              combatant: c,
+              updates: {
+                vigor: attackerStrainOutcome.vigor,
+                tmv: attackerStrainOutcome.tvg,
+                strain: attackerStrainOutcome.strain,
+              },
+            });
           }
           return updatedAttacker;
         }
@@ -914,14 +1136,14 @@ export default function CombatTracker({
         const out = outcomeByTargetId.get(c.id);
         if (!out || !out.hit) return c;
 
-        const nextVigor = c.vigor - out.vigorLost;
+        const nextVigor = Math.max(-c.vigorMax, c.vigor - out.vigorLost);
         const nextTmv = Math.max(0, c.tmv - out.tmvAbsorbed);
         const nextAp = Math.max(0, c.ap - out.apBroken);
         // Taking hit clears Unaware
         const nextStatuses = c.statuses.filter((s) => s.key !== 'unaware');
 
-        if (c.kind === 'pc') {
-          updatedPcs.push({
+        if (c.kind === 'pc' || (c.kind === 'npc' && c.sourceNpcId && isLeader)) {
+          updatedEntities.push({
             combatant: c,
             updates: { vigor: nextVigor, tmv: nextTmv, ap: nextAp },
           });
@@ -964,7 +1186,7 @@ export default function CombatTracker({
 
     setAttackModal(null);
 
-    for (const item of updatedPcs) {
+    for (const item of updatedEntities) {
       await syncPcStatsToDb(item.combatant, item.updates);
     }
   };
@@ -981,7 +1203,9 @@ export default function CombatTracker({
     const isCurrentTurn = encounter.activeCombatantId === c.id;
     const isExpanded = expandedIds.has(c.id);
     const effectiveEva = getEffectiveEva(c);
-    const activeAbTab = abilityTabByCombatant[c.id] || 'class';
+    const hasCreatureAbilities = c.kind === 'npc' && c.abilities.some((a) => a.sourceKind === 'npc');
+    const defaultAbTab = c.kind === 'npc' ? (hasCreatureAbilities ? 'class' : 'basic') : 'class';
+    const activeAbTab = abilityTabByCombatant[c.id] || defaultAbTab;
     const quickAttackAbility = c.abilities.find((a) => a.type === 'attack') || null;
     const canQuickAttack = quickAttackAbility
       ? canUseCombatAbility(c, quickAttackAbility)
@@ -1360,18 +1584,33 @@ export default function CombatTracker({
                   Active Abilities ({filteredAbilities.length})
                 </span>
                 <div className="flex items-center gap-1">
-                  {(['class', 'discipline', 'equipment', 'basic'] as const).map((tab) => (
-                    <button
-                      key={tab}
-                      type="button"
-                      onClick={() => setAbilityTabByCombatant((prev) => ({ ...prev, [c.id]: tab }))}
-                      className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider ${
-                        activeAbTab === tab ? 'rev-btn-primary' : 'rev-btn-secondary opacity-70'
-                      }`}
-                    >
-                      {tab === 'class' ? 'Class' : tab === 'discipline' ? 'Discipline' : tab === 'equipment' ? 'Equipment' : 'Basic'}
-                    </button>
-                  ))}
+                  {(['class', 'discipline', 'equipment', 'basic'] as const)
+                    .filter((tab) => {
+                      if (c.kind !== 'npc') return true;
+                      if (tab === 'basic') return true;
+                      if (tab === 'class') return c.abilities.some((a) => a.sourceKind === 'npc' || a.sourceKind === 'class');
+                      return c.abilities.some((a) => a.sourceKind === tab);
+                    })
+                    .map((tab) => (
+                      <button
+                        key={tab}
+                        type="button"
+                        onClick={() => setAbilityTabByCombatant((prev) => ({ ...prev, [c.id]: tab }))}
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider ${
+                          activeAbTab === tab ? 'rev-btn-primary' : 'rev-btn-secondary opacity-70'
+                        }`}
+                      >
+                        {tab === 'class'
+                          ? c.kind === 'npc'
+                            ? 'Creature'
+                            : 'Class'
+                          : tab === 'discipline'
+                          ? 'Discipline'
+                          : tab === 'equipment'
+                          ? 'Equipment'
+                          : 'Basic'}
+                      </button>
+                    ))}
                 </div>
               </div>
 
@@ -1499,100 +1738,214 @@ export default function CombatTracker({
       {!encounter.active ? (
         /* ========================= SETUP VIEW ========================= */
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          {/* Participating Party Characters */}
-          <div className="lg:col-span-5 sheet-panel p-5 space-y-4">
-            <div className="flex items-center justify-between border-b rev-divider pb-2.5">
-              <h3 className="font-spectral font-bold text-lg" style={{ color: 'var(--rev-text-bright)' }}>
-                Party Characters ({selectedPcIds.size}/{sharedChars.length})
-              </h3>
-              <button
-                type="button"
-                onClick={() =>
-                  setSelectedPcIds((prev) =>
-                    prev.size === sharedChars.length
-                      ? new Set()
-                      : new Set(sharedChars.map((s) => s.character_id))
-                  )
-                }
-                className="text-xs font-bold hover:underline"
-                style={{ color: 'var(--rev-accent-text)' }}
-              >
-                {selectedPcIds.size === sharedChars.length ? 'Clear All' : 'Select All'}
-              </button>
-            </div>
+          {/* Participating Party Characters & Party NPC Storage */}
+          <div className="lg:col-span-5 space-y-5">
+            <div className="sheet-panel p-5 space-y-4">
+              <div className="flex items-center justify-between border-b rev-divider pb-2.5">
+                <h3 className="font-spectral font-bold text-lg" style={{ color: 'var(--rev-text-bright)' }}>
+                  Party Characters ({selectedPcIds.size}/{sharedChars.length})
+                </h3>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSelectedPcIds((prev) =>
+                      prev.size === sharedChars.length
+                        ? new Set()
+                        : new Set(sharedChars.map((s) => s.character_id))
+                    )
+                  }
+                  className="text-xs font-bold hover:underline"
+                  style={{ color: 'var(--rev-accent-text)' }}
+                >
+                  {selectedPcIds.size === sharedChars.length ? 'Clear All' : 'Select All'}
+                </button>
+              </div>
 
-            {sharedChars.length === 0 ? (
-              <p className="text-xs italic py-4 text-center" style={{ color: 'var(--rev-text-muted)' }}>
-                No shared characters in this party yet.
-              </p>
-            ) : (
-              <div className="space-y-2">
-                {sharedChars.map((s) => {
-                  const c = s.character;
-                  const data = safeCharacterData(c.data);
-                  const checked = selectedPcIds.has(c.id);
-                  const side = pcSideOverrides[c.id] || 'ally';
-                  return (
-                    <div
-                      key={c.id}
-                      onClick={() =>
-                        setSelectedPcIds((prev) => {
-                          const next = new Set(prev);
-                          if (next.has(c.id)) next.delete(c.id);
-                          else next.add(c.id);
-                          return next;
-                        })
-                      }
-                      className="rev-card p-3 flex items-center justify-between gap-2 cursor-pointer"
-                      style={{
-                        borderColor: checked ? 'var(--rev-accent-border)' : undefined,
-                        backgroundColor: checked ? 'var(--rev-accent-soft)' : undefined,
-                      }}
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => {}}
-                          style={{ accentColor: 'var(--rev-accent)' }}
-                        />
-                        <div className="min-w-0">
-                          <div className="font-bold text-sm truncate" style={{ color: 'var(--rev-text-bright)' }}>
-                            {c.name}
-                          </div>
-                          <div className="text-[11px] truncate tabular-nums" style={{ color: 'var(--rev-text-muted)' }}>
-                            VG {data.trackers.vigor}/{vigorMax(data)} · AP {data.trackers.ap}/{apMax(data, getEntryByName)} · REF {data.attributes.ref}
+              {sharedChars.length === 0 ? (
+                <p className="text-xs italic py-4 text-center" style={{ color: 'var(--rev-text-muted)' }}>
+                  No shared characters in this party yet.
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {sharedChars.map((s) => {
+                    const c = s.character;
+                    const data = safeCharacterData(c.data);
+                    const checked = selectedPcIds.has(c.id);
+                    const side = pcSideOverrides[c.id] || 'ally';
+                    return (
+                      <div
+                        key={c.id}
+                        onClick={() =>
+                          setSelectedPcIds((prev) => {
+                            const next = new Set(prev);
+                            if (next.has(c.id)) next.delete(c.id);
+                            else next.add(c.id);
+                            return next;
+                          })
+                        }
+                        className="rev-card p-3 flex items-center justify-between gap-2 cursor-pointer"
+                        style={{
+                          borderColor: checked ? 'var(--rev-accent-border)' : undefined,
+                          backgroundColor: checked ? 'var(--rev-accent-soft)' : undefined,
+                        }}
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => {}}
+                            style={{ accentColor: 'var(--rev-accent)' }}
+                          />
+                          <div className="min-w-0">
+                            <div className="font-bold text-sm truncate" style={{ color: 'var(--rev-text-bright)' }}>
+                              {c.name}
+                            </div>
+                            <div className="text-[11px] truncate tabular-nums" style={{ color: 'var(--rev-text-muted)' }}>
+                              VG {data.trackers.vigor}/{vigorMax(data)} · AP {data.trackers.ap}/{apMax(data, getEntryByName)} · REF {data.attributes.ref}
+                            </div>
                           </div>
                         </div>
+                        <select
+                          value={side}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={(e) =>
+                            setPcSideOverrides((prev) => ({
+                              ...prev,
+                              [c.id]: e.target.value as CombatantSide,
+                            }))
+                          }
+                          className="rev-input px-2 py-1 text-[11px] font-bold"
+                        >
+                          <option value="ally">Ally</option>
+                          <option value="enemy">Enemy</option>
+                        </select>
                       </div>
-                      <select
-                        value={side}
-                        onClick={(e) => e.stopPropagation()}
-                        onChange={(e) =>
-                          setPcSideOverrides((prev) => ({
-                            ...prev,
-                            [c.id]: e.target.value as CombatantSide,
-                          }))
-                        }
-                        className="rev-input px-2 py-1 text-[11px] font-bold"
-                      >
-                        <option value="ally">Ally</option>
-                        <option value="enemy">Enemy</option>
-                      </select>
-                    </div>
-                  );
-                })}
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {isLeader && (
+              <div className="sheet-panel p-5 space-y-4">
+                <div className="flex items-center justify-between border-b rev-divider pb-2.5">
+                  <div>
+                    <h3 className="font-spectral font-bold text-lg" style={{ color: 'var(--rev-text-bright)' }}>
+                      Party NPC Storage ({selectedPartyNpcCount}/{partyNpcs.length})
+                    </h3>
+                    <p className="text-[11px]" style={{ color: 'var(--rev-text-muted)' }}>
+                      Selected NPCs enter combat as themselves with live synced vitals.
+                    </p>
+                  </div>
+                  {partyNpcs.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSelectedPartyNpcIds((prev) =>
+                          prev.size === partyNpcs.length
+                            ? new Set()
+                            : new Set(partyNpcs.map((n) => n.id))
+                        )
+                      }
+                      className="text-xs font-bold hover:underline shrink-0"
+                      style={{ color: 'var(--rev-accent-text)' }}
+                    >
+                      {selectedPartyNpcIds.size === partyNpcs.length ? 'Clear All' : 'Select All'}
+                    </button>
+                  )}
+                </div>
+
+                {partyNpcs.length === 0 ? (
+                  <p className="text-xs italic py-3 text-center" style={{ color: 'var(--rev-text-muted)' }}>
+                    No NPCs in Party NPC Storage yet. Add them in the Party NPCs tab to select them here.
+                  </p>
+                ) : (
+                  <div className="space-y-2 max-h-64 overflow-y-auto pr-1 custom-scrollbar">
+                    {partyNpcs.map((npc) => {
+                      const checked = selectedPartyNpcIds.has(npc.id);
+                      const side = partyNpcSideOverrides[npc.id] || 'enemy';
+                      return (
+                        <div
+                          key={npc.id}
+                          onClick={() =>
+                            setSelectedPartyNpcIds((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(npc.id)) next.delete(npc.id);
+                              else next.add(npc.id);
+                              return next;
+                            })
+                          }
+                          className="rev-card p-3 flex items-center justify-between gap-2 cursor-pointer"
+                          style={{
+                            borderColor: checked ? 'var(--rev-accent-border)' : undefined,
+                            backgroundColor: checked ? 'var(--rev-accent-soft)' : undefined,
+                          }}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => {}}
+                              style={{ accentColor: 'var(--rev-accent)' }}
+                            />
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="font-bold text-sm truncate" style={{ color: 'var(--rev-text-bright)' }}>
+                                  {npc.name}
+                                </span>
+                                {npc.folder && (
+                                  <span
+                                    className="text-[10px] font-bold px-1.5 py-0.5 rounded border shrink-0"
+                                    style={{
+                                      borderColor: 'var(--rev-border)',
+                                      backgroundColor: 'var(--rev-surface-inset)',
+                                      color: 'var(--rev-text-muted)',
+                                    }}
+                                  >
+                                    {npc.folder}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[11px] truncate tabular-nums" style={{ color: 'var(--rev-text-muted)' }}>
+                                {npc.role || 'Creature'} · VG {npc.trackers?.vigor ?? npc.stats.vigorMax}/{npc.stats.vigorMax} · AP {npc.trackers?.ap ?? npc.stats.apMax} · EVA {npc.stats.eva}
+                              </div>
+                            </div>
+                          </div>
+                          <select
+                            value={side}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={(e) =>
+                              setPartyNpcSideOverrides((prev) => ({
+                                ...prev,
+                                [npc.id]: e.target.value as CombatantSide,
+                              }))
+                            }
+                            className="rev-input px-2 py-1 text-[11px] font-bold"
+                          >
+                            <option value="enemy">Enemy</option>
+                            <option value="ally">Ally</option>
+                          </select>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             )}
           </div>
 
-          {/* Add NPCs from Library & Start Combat */}
+          {/* Quick-Add Temporary Creatures & Start Combat */}
           <div className="lg:col-span-7 space-y-5">
             <div className="sheet-panel p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b rev-divider pb-2.5">
-                <h3 className="font-spectral font-bold text-lg" style={{ color: 'var(--rev-text-bright)' }}>
-                  Add NPCs &amp; Enemies
-                </h3>
+                <div>
+                  <h3 className="font-spectral font-bold text-lg" style={{ color: 'var(--rev-text-bright)' }}>
+                    Quick-Add Creatures
+                  </h3>
+                  <p className="text-[11px]" style={{ color: 'var(--rev-text-muted)' }}>
+                    Temporary encounter-only combatants from Personal Templates or quick stats; removed when combat ends.
+                  </p>
+                </div>
                 <button
                   type="button"
                   onClick={() => setQuickCustomOpen((p) => !p)}
@@ -1668,23 +2021,40 @@ export default function CombatTracker({
                 </form>
               )}
 
-              {savedNpcs.length === 0 ? (
+              {personalNpcs.length === 0 ? (
                 <p className="text-xs italic py-2" style={{ color: 'var(--rev-text-muted)' }}>
-                  No saved creatures in your NPC Creator yet. Use &ldquo;NPC Creator&rdquo; in the main menu or &ldquo;+ Quick Custom Combatant&rdquo; above.
+                  No personal NPC templates yet. Use &ldquo;+ Quick Custom Combatant&rdquo; above or create templates in NPC Creator.
                 </p>
               ) : (
-                <div className="space-y-2 max-h-56 overflow-y-auto pr-1 custom-scrollbar">
-                  {savedNpcs.map((npc) => (
+                <div className="space-y-1.5 max-h-72 overflow-y-auto pr-1 custom-scrollbar">
+                  <div className="text-[10px] font-bold uppercase tracking-widest px-0.5" style={{ color: 'var(--rev-text-muted)' }}>
+                    Personal Templates ({personalNpcs.length} · Quick Add)
+                  </div>
+                  {personalNpcs.map((npc) => (
                     <div key={npc.id} className="rev-inset p-2.5 flex flex-wrap items-center justify-between gap-2">
                       <div className="min-w-0 flex-1">
-                        <div className="font-bold text-sm truncate" style={{ color: 'var(--rev-text-bright)' }}>
-                          {npc.name}
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="font-bold text-sm truncate" style={{ color: 'var(--rev-text-bright)' }}>
+                            {npc.name}
+                          </span>
+                          {npc.folder && (
+                            <span
+                              className="text-[10px] font-bold px-1.5 py-0.5 rounded border shrink-0"
+                              style={{
+                                borderColor: 'var(--rev-border)',
+                                backgroundColor: 'var(--rev-surface-inset)',
+                                color: 'var(--rev-text-muted)',
+                              }}
+                            >
+                              {npc.folder}
+                            </span>
+                          )}
                         </div>
                         <div className="text-[11px] tabular-nums" style={{ color: 'var(--rev-text-muted)' }}>
-                          {npc.role || 'Creature'} · VG {npc.stats.vigorMax} · AP {npc.stats.apMax} · EVA {npc.stats.eva} · REF {npc.attributes.ref}
+                          {npc.role || 'Template'} · VG {npc.stats.vigorMax} · AP {npc.stats.apMax} · EVA {npc.stats.eva} · REF {npc.attributes.ref}
                         </div>
                       </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
+                      <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
                         <select
                           value={npcAddSide[npc.id] || 'enemy'}
                           onChange={(e) => setNpcAddSide((p) => ({ ...p, [npc.id]: e.target.value as CombatantSide }))}
@@ -1703,10 +2073,10 @@ export default function CombatTracker({
                         />
                         <button
                           type="button"
-                          onClick={() => handleStageNpc(npc)}
+                          onClick={() => handleStageQuickTemplate(npc)}
                           className="rev-btn-primary px-3 py-1 text-xs font-bold"
                         >
-                          + Add
+                          + Quick Add
                         </button>
                       </div>
                     </div>
@@ -1714,11 +2084,11 @@ export default function CombatTracker({
                 </div>
               )}
 
-              {/* Staged NPCs */}
+              {/* Staged Quick-Add NPCs */}
               {stagedNpcs.length > 0 && (
                 <div className="pt-2 border-t rev-divider-subtle space-y-2">
                   <span className="text-[10px] font-bold uppercase tracking-widest" style={{ color: 'var(--rev-text-muted)' }}>
-                    Staged Creatures
+                    Staged Temporary Creatures (Cleared on Encounter End)
                   </span>
                   <div className="flex flex-wrap gap-2">
                     {stagedNpcs.map((item, idx) => (
@@ -1757,7 +2127,7 @@ export default function CombatTracker({
               <button
                 type="button"
                 onClick={handleStartCombat}
-                disabled={selectedPcIds.size === 0 && stagedNpcs.length === 0}
+                disabled={selectedPcIds.size === 0 && selectedPartyNpcCount === 0 && stagedNpcs.length === 0}
                 className="rev-btn-primary px-6 py-3 font-bold text-sm shadow-sm disabled:opacity-40 shrink-0"
               >
                 Start Combat Encounter →
@@ -2011,14 +2381,13 @@ export default function CombatTracker({
                   <label className="flex flex-col gap-1 text-[11px] font-bold uppercase tracking-wider" style={{ color: 'var(--rev-text-muted)' }}>
                     Attack Ability
                     <select
-                      value={attackModal.ability?.id || 'none'}
+                      value={attackModal.ability?.id || attackAbilities[0]?.id || ''}
                       onChange={(e) => {
                         const chosen = attackAbilities.find((a) => a.id === e.target.value) || null;
                         setAttackModal((prev) => (prev ? { ...prev, ability: chosen } : prev));
                       }}
                       className="rev-input px-2.5 py-2 text-xs font-bold"
                     >
-                      <option value="none">Standard Attack (+0 ACC / +0 DMG)</option>
                       {attackAbilities.map((ab) => (
                         <option key={ab.id} value={ab.id}>
                           {ab.name} ({ab.acc || '+0'} ACC, {ab.dmg || '+0'} DMG, {ab.snCost} SN)
@@ -2290,39 +2659,105 @@ export default function CombatTracker({
                 ×
               </button>
             </div>
-            <div className="p-4 overflow-y-auto space-y-3">
-              {savedNpcs.map((npc) => (
-                <div key={npc.id} className="rev-inset p-2.5 flex items-center justify-between gap-2">
-                  <div>
-                    <div className="font-bold text-sm" style={{ color: 'var(--rev-text-bright)' }}>{npc.name}</div>
-                    <div className="text-[11px]" style={{ color: 'var(--rev-text-muted)' }}>VG {npc.stats.vigorMax} · EVA {npc.stats.eva} · AP {npc.stats.apMax}</div>
+            <div className="p-4 overflow-y-auto space-y-4">
+              {isLeader && partyNpcs.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-[10px] font-bold uppercase tracking-widest" style={{ color: 'var(--rev-accent-text)' }}>
+                    Party NPC Storage ({partyNpcs.length} · Synced)
                   </div>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const created = buildCombatantFromNpc(npc, 'ally');
-                        commitEncounter((p) => ({ ...p, combatants: [...p.combatants, created] }));
-                        setAddReinforcementOpen(false);
-                      }}
-                      className="rev-btn-secondary px-2.5 py-1 text-xs font-bold"
-                    >
-                      + Ally
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const created = buildCombatantFromNpc(npc, 'enemy');
-                        commitEncounter((p) => ({ ...p, combatants: [...p.combatants, created] }));
-                        setAddReinforcementOpen(false);
-                      }}
-                      className="rev-btn-primary px-2.5 py-1 text-xs font-bold"
-                    >
-                      + Enemy
-                    </button>
-                  </div>
+                  {partyNpcs.map((npc) => {
+                    const alreadyInCombat = encounter.combatants.some(
+                      (c) => c.kind === 'npc' && c.sourceNpcId === npc.id
+                    );
+                    return (
+                      <div key={npc.id} className="rev-inset p-2.5 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-bold text-sm truncate" style={{ color: 'var(--rev-text-bright)' }}>
+                            {npc.name}
+                          </div>
+                          <div className="text-[11px] tabular-nums" style={{ color: 'var(--rev-text-muted)' }}>
+                            VG {npc.trackers?.vigor ?? npc.stats.vigorMax}/{npc.stats.vigorMax} · EVA {npc.stats.eva} · AP {npc.trackers?.ap ?? npc.stats.apMax}
+                          </div>
+                        </div>
+                        {alreadyInCombat ? (
+                          <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-1 rounded border" style={{ borderColor: 'var(--rev-border)', color: 'var(--rev-text-muted)' }}>
+                            In Combat
+                          </span>
+                        ) : (
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const created = buildCombatantFromNpc(npc, 'ally', undefined, getAbilities);
+                                commitEncounter((p) => ({ ...p, combatants: [...p.combatants, created] }));
+                                setAddReinforcementOpen(false);
+                              }}
+                              className="rev-btn-secondary px-2.5 py-1 text-xs font-bold"
+                            >
+                              + Ally
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const created = buildCombatantFromNpc(npc, 'enemy', undefined, getAbilities);
+                                commitEncounter((p) => ({ ...p, combatants: [...p.combatants, created] }));
+                                setAddReinforcementOpen(false);
+                              }}
+                              className="rev-btn-primary px-2.5 py-1 text-xs font-bold"
+                            >
+                              + Enemy
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
-              ))}
+              )}
+
+              {personalNpcs.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-[10px] font-bold uppercase tracking-widest" style={{ color: 'var(--rev-text-muted)' }}>
+                    Personal Templates ({personalNpcs.length} · Quick Add · Encounter Only)
+                  </div>
+                  {personalNpcs.map((npc) => (
+                    <div key={npc.id} className="rev-inset p-2.5 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="font-bold text-sm truncate" style={{ color: 'var(--rev-text-bright)' }}>
+                          {npc.name}
+                        </div>
+                        <div className="text-[11px] tabular-nums" style={{ color: 'var(--rev-text-muted)' }}>
+                          VG {npc.stats.vigorMax} · EVA {npc.stats.eva} · AP {npc.stats.apMax}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const created = buildCombatantFromNpc({ ...npc, partyId: undefined }, 'ally', undefined, getAbilities);
+                            commitEncounter((p) => ({ ...p, combatants: [...p.combatants, created] }));
+                            setAddReinforcementOpen(false);
+                          }}
+                          className="rev-btn-secondary px-2.5 py-1 text-xs font-bold"
+                        >
+                          + Ally
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const created = buildCombatantFromNpc({ ...npc, partyId: undefined }, 'enemy', undefined, getAbilities);
+                            commitEncounter((p) => ({ ...p, combatants: [...p.combatants, created] }));
+                            setAddReinforcementOpen(false);
+                          }}
+                          className="rev-btn-primary px-2.5 py-1 text-xs font-bold"
+                        >
+                          + Enemy
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
 
               <form onSubmit={handleAddQuickCombatant} className="border-t rev-divider pt-3 grid grid-cols-2 sm:grid-cols-4 gap-2">
                 <input

@@ -21,6 +21,7 @@ export type Party = {
   name: string;
   description?: string;
   calendar_date?: ReverieCalendarDate | null;
+  npcs?: CustomNpc[];
   owner_id: string;
   created_at: string;
 };
@@ -175,6 +176,7 @@ export type CharacterData = {
   relationships: { id: string; name: string; faction: string; role: string; description: string; }[];
   allowedEditors?: AllowedEditor[];
   dynamicTheme?: boolean;
+  folder?: string;
 };
 
 export type CompendiumEntry = {
@@ -256,6 +258,9 @@ export type PartyNpcVitalsSyncPayload = {
 export type CustomNpc = {
   id: string;
   partyId?: string;
+  templateId?: string;
+  folder?: string;
+  defaultInstanceFolder?: string;
   name: string;
   role: string;
   className: string;

@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { RealtimeChannel, User } from '@supabase/supabase-js';
+import type { User } from '@supabase/supabase-js';
 import OBR, { type Image, type Item } from '@owlbear-rodeo/sdk';
 import { supabase } from '../supabase';
 import { useCompendium } from '../CompendiumContext';
+import { useTheme } from '../theme/ThemeContext';
 import { dpMax, strainMax, vigorMax, apMax } from '../calc';
 import type {
   Character,
@@ -10,27 +11,50 @@ import type {
   CombatEncounterState,
   CustomNpc,
   Party,
-  PartyMember,
   PartyNpcVitalsSyncPayload,
   PartyVitalsSyncPayload,
 } from '../types';
 import { safeCharacterData, saveAndMirrorCharacter } from '../utils/characterSync';
 import {
+  createPartyNpc,
   ensureNpcTrackers,
+  getNumberedNpcInstanceName,
+  normalizeNpc,
+  subscribeAccountNpcTemplates,
+  syncLoadNpcsFromCloud,
   syncLoadPartyNpcsFromCloud,
+  syncUpsertNpcToCloud,
   syncUpsertPartyNpcToCloud,
+  upsertNpc,
 } from '../utils/npcStorage';
-import { sendEphemeralBroadcast } from '../hooks/useVisibilityRealtime';
 import {
-  subscribeLocalRealtime,
-  subscribeRealtimeChannelReleased,
-} from '../utils/localRealtimeBus';
+  acquireSharedChannel,
+  sendSharedOrEphemeralBroadcast,
+  type PostgresChangeSpec,
+} from '../utils/realtimeChannelManager';
+import {
+  applyVitalTrackerDelta,
+  buildCharacterVitalsPayload,
+  buildNpcVitalsPayload,
+} from '../utils/vitalMath';
+import { normalizeFolderName } from '../utils/folderOrganizer';
+import { getCombatStorageKey, normalizeCombatEncounter } from '../utils/combatTrackerState';
+import {
+  fetchAccessibleUserParties,
+  fetchEnrichedPartyCharacters,
+  type SharedPartyCharacterRow,
+} from '../utils/partyData';
 import { setupObrContextMenu } from './contextMenu';
-import { SCENE_PARTY_META_KEY, TOKEN_LINK_META_KEY } from './constants';
+import {
+  SCENE_PARTY_META_KEY,
+  SCENE_VITALS_POSITION_META_KEY,
+  TOKEN_LINK_META_KEY,
+} from './constants';
 import { parsePartyIdFromLink } from './partyLink';
 import {
   removeCanvasVitalsForToken,
   readTokenLink,
+  readVitalBarMeta,
   syncCanvasTokenVitals,
 } from './tokenVitalsRenderer';
 import type {
@@ -41,15 +65,87 @@ import type {
   TokenEntityKind,
   VitalKind,
   VitalsBarPosition,
+  VitalsPositionMode,
 } from './types';
 import {
   applyPartyNpcVitalsPayload,
   applyPartyVitalsPayload,
+  computeCombatOutlineMap,
   extractVitalsFromCharacter,
   extractVitalsFromNpc,
 } from './vitalsFormatter';
 
 const LOCAL_PARTY_STORAGE_KEY = 'reverie_obr_party_link_v1';
+const LOCAL_VITALS_POS_STORAGE_KEY = 'reverie_obr_vitals_pos_v1';
+const OBR_FAST_CACHE_STORAGE_KEY = 'reverie_obr_fast_cache_v1';
+
+type ObrFastCache = {
+  userId: string;
+  partyId: string;
+  partyName: string;
+  partyOwnerId: string;
+  isPartyLeader: boolean;
+  vitals: Array<[string, ObrVitalsSnapshot]>;
+  editableIds: string[];
+  combatEncounter?: CombatEncounterState | null;
+  updatedAt: string;
+};
+
+function readCachedSupabaseUser(): User | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const key = window.localStorage.key(i);
+      if (!key || !/^sb-.*-auth-token$/.test(key)) continue;
+      const raw = window.localStorage.getItem(key);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw) as {
+        user?: User;
+        currentSession?: { user?: User };
+      };
+      const candidate = parsed?.user ?? parsed?.currentSession?.user ?? null;
+      if (candidate?.id) {
+        return candidate;
+      }
+    }
+  } catch {
+    // ignore cache parse errors
+  }
+  return null;
+}
+
+function readStoredCombatEncounter(partyId: string | null): CombatEncounterState | null {
+  if (typeof window === 'undefined' || !partyId) return null;
+  try {
+    const raw = window.localStorage.getItem(getCombatStorageKey(partyId));
+    if (!raw) return null;
+    return normalizeCombatEncounter(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+function readObrFastCache(userId: string | null, partyId: string | null): ObrFastCache | null {
+  if (typeof window === 'undefined' || !userId || !partyId) return null;
+  try {
+    const raw = window.localStorage.getItem(OBR_FAST_CACHE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as ObrFastCache;
+    if (!parsed || parsed.userId !== userId || parsed.partyId !== partyId) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeObrFastCache(cache: ObrFastCache): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(OBR_FAST_CACHE_STORAGE_KEY, JSON.stringify(cache));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 function readStoredPartyId(): string | null {
   if (typeof window === 'undefined') return null;
@@ -74,6 +170,25 @@ function writeStoredPartyId(partyId: string | null): void {
   }
 }
 
+function readStoredVitalsPosition(): VitalsBarPosition {
+  if (typeof window === 'undefined') return 'bottom';
+  try {
+    const val = window.localStorage.getItem(LOCAL_VITALS_POS_STORAGE_KEY);
+    return val === 'top' ? 'top' : 'bottom';
+  } catch {
+    return 'bottom';
+  }
+}
+
+function writeStoredVitalsPosition(pos: VitalsBarPosition): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(LOCAL_VITALS_POS_STORAGE_KEY, pos);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export type SceneTokenOption = {
   id: string;
   name: string;
@@ -81,21 +196,25 @@ export type SceneTokenOption = {
   link: TokenCharacterLink | null;
 };
 
-type PartyCharacterRow = {
-  party_id: string;
-  character_id: string;
-  user_id: string;
-  character_name?: string;
-  character_data?: CharacterData;
-  created_at?: string;
-};
-
 export function useObrRealtimeSync() {
   const { getEntryByName } = useCompendium();
-  const [user, setUser] = useState<User | null>(null);
-  const [username, setUsername] = useState<string>('');
-  const [authLoading, setAuthLoading] = useState(true);
-  const [channelEpoch, setChannelEpoch] = useState(0);
+  const { theme } = useTheme();
+  const themeColorsRef = useRef(theme.colors);
+  themeColorsRef.current = theme.colors;
+
+  const [initialCachedUser] = useState<User | null>(() => readCachedSupabaseUser());
+  const [initialPartyId] = useState<string | null>(() => readStoredPartyId());
+  const [initialFastCache] = useState<ObrFastCache | null>(() =>
+    readObrFastCache(initialCachedUser?.id ?? null, initialPartyId)
+  );
+
+  const [user, setUser] = useState<User | null>(initialCachedUser);
+  const [username, setUsername] = useState<string>(() =>
+    initialCachedUser?.user_metadata?.username
+      ? String(initialCachedUser.user_metadata.username)
+      : initialCachedUser?.email?.split('@')[0] || ''
+  );
+  const [authLoading, setAuthLoading] = useState(() => !initialCachedUser);
 
   const [obrAvailable] = useState(() => OBR.isAvailable);
   const [obrReady, setObrReady] = useState(() => OBR.isReady);
@@ -103,16 +222,51 @@ export function useObrRealtimeSync() {
 
   const [sceneTokens, setSceneTokens] = useState<SceneTokenOption[]>([]);
   const [selectedTokenIds, setSelectedTokenIds] = useState<string[]>([]);
-  const [scenePartyId, setScenePartyIdState] = useState<string | null>(() => readStoredPartyId());
+  const [scenePartyId, setScenePartyIdState] = useState<string | null>(initialPartyId);
+  const [universalPosition, setUniversalPositionState] = useState<VitalsBarPosition>(() =>
+    readStoredVitalsPosition()
+  );
   const [partyLinkError, setPartyLinkError] = useState<string | null>(null);
 
   const [userParties, setUserParties] = useState<Party[]>([]);
-  const [linkedParty, setLinkedParty] = useState<Party | null>(null);
-  const [isPartyLeader, setIsPartyLeader] = useState(false);
+  const [linkedParty, setLinkedParty] = useState<Party | null>(() =>
+    initialFastCache
+      ? ({
+          id: initialFastCache.partyId,
+          name: initialFastCache.partyName,
+          owner_id: initialFastCache.partyOwnerId,
+        } as Party)
+      : null
+  );
+  const [isPartyLeader, setIsPartyLeader] = useState(() =>
+    Boolean(initialFastCache?.isPartyLeader)
+  );
   const [assignableEntities, setAssignableEntities] = useState<AssignableEntityEntry[]>([]);
-  const [vitalsByCharId, setVitalsByCharId] = useState<Map<string, ObrVitalsSnapshot>>(new Map());
-  const [loadingData, setLoadingData] = useState(false);
+  const [cachedEditableIds, setCachedEditableIds] = useState<Set<string>>(
+    () => new Set(initialFastCache?.editableIds ?? [])
+  );
+  const [accountNpcTemplates, setAccountNpcTemplates] = useState<CustomNpc[]>([]);
+  const [accountNpcSyncError, setAccountNpcSyncError] = useState<string | null>(null);
+  const [missingNpcTable, setMissingNpcTable] = useState(false);
+  const [vitalsByCharId, setVitalsByCharId] = useState<Map<string, ObrVitalsSnapshot>>(() =>
+    initialFastCache ? new Map(initialFastCache.vitals) : new Map()
+  );
+  const [combatEncounter, setCombatEncounter] = useState<CombatEncounterState | null>(
+    () =>
+      readStoredCombatEncounter(initialPartyId) ??
+      (initialFastCache?.combatEncounter
+        ? normalizeCombatEncounter(initialFastCache.combatEncounter)
+        : null)
+  );
+  const [loadingData, setLoadingData] = useState(() =>
+    Boolean(initialCachedUser && initialPartyId && !initialFastCache)
+  );
   const [dataError, setDataError] = useState<string | null>(null);
+
+  const combatOutlineByEntityId = useMemo(
+    () => computeCombatOutlineMap(combatEncounter),
+    [combatEncounter]
+  );
 
   const clientSessionIdRef = useRef(
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -122,10 +276,15 @@ export function useObrRealtimeSync() {
   const localSenderTokenRef = useRef<symbol>(Symbol('obr-realtime'));
   const charsByIdRef = useRef<Map<string, Character>>(new Map());
   const npcsByIdRef = useRef<Map<string, CustomNpc>>(new Map());
-  const vitalsByCharIdRef = useRef<Map<string, ObrVitalsSnapshot>>(new Map());
+  const vitalsByCharIdRef = useRef<Map<string, ObrVitalsSnapshot>>(vitalsByCharId);
   vitalsByCharIdRef.current = vitalsByCharId;
+  const universalPositionRef = useRef<VitalsBarPosition>(universalPosition);
+  universalPositionRef.current = universalPosition;
   const isPartyLeaderRef = useRef(isPartyLeader);
   isPartyLeaderRef.current = isPartyLeader;
+  const combatOutlineRef = useRef(combatOutlineByEntityId);
+  combatOutlineRef.current = combatOutlineByEntityId;
+  const lastTokenSurfaceKeyRef = useRef<string>('');
 
   // Resolve display username matching App.tsx
   useEffect(() => {
@@ -188,18 +347,34 @@ export function useObrRealtimeSync() {
           return;
         }
         const [items, selection, meta] = await Promise.all([
-          OBR.scene.items.getItems<Image>((item): item is Image => item.type === 'IMAGE'),
+          OBR.scene.items.getItems<Image>(
+            (item): item is Image => item.type === 'IMAGE' && !readVitalBarMeta(item)
+          ),
           OBR.player.getSelection(),
           OBR.scene.getMetadata(),
         ]);
-        setSceneTokens(
-          items.map((item) => ({
-            id: item.id,
-            name: item.name || 'Unnamed Token',
-            imageUrl: item.image?.url,
-            link: readTokenLink(item),
-          }))
-        );
+        const nextOptions = items.map((item) => ({
+          id: item.id,
+          name: item.name || 'Unnamed Token',
+          imageUrl: item.image?.url,
+          link: readTokenLink(item),
+        }));
+        lastTokenSurfaceKeyRef.current = items
+          .map((item) =>
+            [
+              item.id,
+              item.name || '',
+              item.text?.plainText || '',
+              Math.round(item.position.x),
+              Math.round(item.position.y),
+              item.scale.x,
+              item.scale.y,
+              item.visible ? 1 : 0,
+              JSON.stringify(readTokenLink(item)),
+            ].join(':')
+          )
+          .join('|');
+        setSceneTokens(nextOptions);
         setSelectedTokenIds(selection ?? []);
 
         const rawParty = meta?.[SCENE_PARTY_META_KEY];
@@ -209,6 +384,13 @@ export function useObrRealtimeSync() {
           setScenePartyIdState(nextId);
           writeStoredPartyId(nextId);
         }
+
+        const rawPos = meta?.[SCENE_VITALS_POSITION_META_KEY];
+        if (rawPos === 'top' || rawPos === 'bottom') {
+          universalPositionRef.current = rawPos;
+          setUniversalPositionState(rawPos);
+          writeStoredVitalsPosition(rawPos);
+        }
       } catch {
         // ignore transient OBR scene transitions
       }
@@ -216,8 +398,13 @@ export function useObrRealtimeSync() {
 
     const initObr = async () => {
       setObrReady(true);
-      await setupObrContextMenu();
       await refreshSceneSnapshot();
+      const isContextVitalsMode =
+        typeof window !== 'undefined' &&
+        new URLSearchParams(window.location.search).get('mode') === 'context-vitals';
+      if (!isContextVitalsMode) {
+        void setupObrContextMenu();
+      }
 
       unsubSceneReady = OBR.scene.onReadyChange((ready) => {
         setSceneReady(ready);
@@ -225,7 +412,30 @@ export function useObrRealtimeSync() {
       });
 
       unsubItems = OBR.scene.items.onChange((items: Item[]) => {
-        const imageTokens = items.filter((item): item is Image => item.type === 'IMAGE');
+        const imageTokens = items.filter(
+          (item): item is Image => item.type === 'IMAGE' && !readVitalBarMeta(item)
+        );
+        const surfaceKey = imageTokens
+          .map((item) =>
+            [
+              item.id,
+              item.name || '',
+              item.text?.plainText || '',
+              Math.round(item.position.x),
+              Math.round(item.position.y),
+              item.scale.x,
+              item.scale.y,
+              item.visible ? 1 : 0,
+              JSON.stringify(readTokenLink(item)),
+            ].join(':')
+          )
+          .join('|');
+
+        if (surfaceKey === lastTokenSurfaceKeyRef.current) {
+          return;
+        }
+        lastTokenSurfaceKeyRef.current = surfaceKey;
+
         setSceneTokens(
           imageTokens.map((item) => ({
             id: item.id,
@@ -234,7 +444,13 @@ export function useObrRealtimeSync() {
             link: readTokenLink(item),
           }))
         );
-        syncCanvasTokenVitals(vitalsByCharIdRef.current);
+        syncCanvasTokenVitals(
+          vitalsByCharIdRef.current,
+          false,
+          themeColorsRef.current,
+          universalPositionRef.current,
+          combatOutlineRef.current
+        );
       });
 
       unsubPlayer = OBR.player.onChange((player) => {
@@ -247,6 +463,12 @@ export function useObrRealtimeSync() {
           const nextId = rawParty.trim() || null;
           setScenePartyIdState(nextId);
           writeStoredPartyId(nextId);
+        }
+        const rawPos = meta?.[SCENE_VITALS_POSITION_META_KEY];
+        if (rawPos === 'top' || rawPos === 'bottom') {
+          universalPositionRef.current = rawPos;
+          setUniversalPositionState(rawPos);
+          writeStoredVitalsPosition(rawPos);
         }
       });
     };
@@ -267,6 +489,19 @@ export function useObrRealtimeSync() {
     };
   }, []);
 
+  const refreshAccountNpcTemplates = useCallback(async () => {
+    if (!user) {
+      setAccountNpcTemplates([]);
+      setAccountNpcSyncError(null);
+      setMissingNpcTable(false);
+      return;
+    }
+    const res = await syncLoadNpcsFromCloud(user.id);
+    setAccountNpcTemplates(res.npcs);
+    setMissingNpcTable(Boolean(res.missingNpcTable));
+    setAccountNpcSyncError(res.status === 'synced' ? null : res.error || null);
+  }, [user]);
+
   // 3. Load User Parties + Characters & Leader-only NPCs for the linked Party
   const loadReverieData = useCallback(async () => {
     if (!user) {
@@ -274,6 +509,9 @@ export function useObrRealtimeSync() {
       setLinkedParty(null);
       setIsPartyLeader(false);
       setAssignableEntities([]);
+      setAccountNpcTemplates([]);
+      setAccountNpcSyncError(null);
+      setMissingNpcTable(false);
       setVitalsByCharId(new Map());
       charsByIdRef.current = new Map();
       npcsByIdRef.current = new Map();
@@ -285,29 +523,14 @@ export function useObrRealtimeSync() {
     setPartyLinkError(null);
 
     try {
-      const normalizedEmail = (user.email || '').toLowerCase();
-
-      const [partiesRes, membersRes] = await Promise.all([
-        supabase.from('parties').select('*').order('created_at', { ascending: false }),
-        supabase.from('party_members').select('*'),
+      const [{ activeParties: accessibleParties }, accountNpcResult] = await Promise.all([
+        fetchAccessibleUserParties(user.id, user.email || ''),
+        syncLoadNpcsFromCloud(user.id),
       ]);
-
-      const allParties = (partiesRes.data as Party[]) || [];
-      const allMemberships = (membersRes.data as PartyMember[]) || [];
-
-      const activePartyIds = new Set([
-        ...allParties.filter((p) => p.owner_id === user.id).map((p) => p.id),
-        ...allMemberships
-          .filter(
-            (m) =>
-              (m.user_id === user.id || m.email.toLowerCase() === normalizedEmail) &&
-              m.status === 'accepted'
-          )
-          .map((m) => m.party_id),
-      ]);
-
-      const accessibleParties = allParties.filter((p) => activePartyIds.has(p.id));
       setUserParties(accessibleParties);
+      setAccountNpcTemplates(accountNpcResult.npcs);
+      setMissingNpcTable(Boolean(accountNpcResult.missingNpcTable));
+      setAccountNpcSyncError(accountNpcResult.status === 'synced' ? null : accountNpcResult.error || null);
 
       if (!scenePartyId) {
         setLinkedParty(null);
@@ -359,21 +582,8 @@ export function useObrRealtimeSync() {
 
       if (sharedErr) throw sharedErr;
 
-      const sharedList = (sharedRows as PartyCharacterRow[]) || [];
-      const partyCharIds = Array.from(
-        new Set(sharedList.map((row) => row.character_id).filter(Boolean))
-      );
-
-      const liveById = new Map<string, Character>();
-      if (partyCharIds.length > 0) {
-        const { data: liveChars } = await supabase
-          .from('characters')
-          .select('*')
-          .in('id', partyCharIds);
-        for (const c of (liveChars as Character[]) || []) {
-          liveById.set(c.id, c);
-        }
-      }
+      const sharedList = (sharedRows as SharedPartyCharacterRow[]) || [];
+      const enrichedCharacters = await fetchEnrichedPartyCharacters(sharedList);
 
       const nextCharMap = new Map<string, Character>();
       const nextNpcMap = new Map<string, CustomNpc>();
@@ -381,22 +591,10 @@ export function useObrRealtimeSync() {
       const nextEntities: AssignableEntityEntry[] = [];
       const seenEntityIds = new Set<string>();
 
-      for (const row of sharedList) {
-        if (!row.character_id || seenEntityIds.has(row.character_id)) continue;
-        seenEntityIds.add(row.character_id);
-
-        const live = liveById.get(row.character_id);
-        const char: Character = live || {
-          id: row.character_id,
-          user_id: row.user_id,
-          name: row.character_name || 'Unnamed Character',
-          data: safeCharacterData(row.character_data),
-          allowed_editors: Array.isArray(row.character_data?.allowedEditors)
-            ? row.character_data.allowedEditors
-            : [],
-          created_at: row.created_at || new Date().toISOString(),
-          updated_at: row.created_at || new Date().toISOString(),
-        };
+      for (const enriched of enrichedCharacters) {
+        const char = enriched.character;
+        if (!char?.id || seenEntityIds.has(char.id)) continue;
+        seenEntityIds.add(char.id);
 
         const normalizedData = safeCharacterData(char.data);
         const isOwned = char.user_id === user.id;
@@ -430,7 +628,7 @@ export function useObrRealtimeSync() {
             entityKind: 'npc',
             name: npc.name || 'Unnamed Creature',
             subtitle: `${npc.role || npc.className || 'Party NPC'} · Tier ${npc.tier ?? 1}`,
-            badge: 'NPC Storage',
+            badge: 'Party NPC',
             partyId: scenePartyId,
             canEdit: true,
             npc,
@@ -441,6 +639,7 @@ export function useObrRealtimeSync() {
       charsByIdRef.current = nextCharMap;
       npcsByIdRef.current = nextNpcMap;
       setAssignableEntities(nextEntities);
+      setCachedEditableIds(new Set(nextEntities.filter((e) => e.canEdit).map((e) => e.id)));
       setVitalsByCharId(nextVitalsMap);
     } catch (err) {
       setDataError(err instanceof Error ? err.message : 'Failed to load party data.');
@@ -453,28 +652,144 @@ export function useObrRealtimeSync() {
     loadReverieData();
   }, [loadReverieData]);
 
-  // 4. Keep Owlbear canvas bars synced whenever vitals or scene readiness changes
+  // Keep combat state synced from local storage + local custom events in the same window/origin
+  useEffect(() => {
+    if (!scenePartyId) {
+      setCombatEncounter(null);
+      return;
+    }
+    const stored = readStoredCombatEncounter(scenePartyId);
+    if (stored) {
+      setCombatEncounter(stored);
+    } else {
+      const fast = readObrFastCache(user?.id ?? null, scenePartyId);
+      setCombatEncounter(
+        fast?.combatEncounter ? normalizeCombatEncounter(fast.combatEncounter) : null
+      );
+    }
+
+    if (typeof window === 'undefined') return;
+    const storageKey = getCombatStorageKey(scenePartyId);
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== storageKey) return;
+      try {
+        setCombatEncounter(e.newValue ? normalizeCombatEncounter(JSON.parse(e.newValue)) : null);
+      } catch {
+        // ignore invalid storage payload
+      }
+    };
+    const onLocalCombatUpdate = (e: Event) => {
+      const detail = (
+        e as CustomEvent<{ partyId?: string; encounter?: CombatEncounterState }>
+      ).detail;
+      if (detail?.partyId === scenePartyId && detail.encounter) {
+        setCombatEncounter(normalizeCombatEncounter(detail.encounter));
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    window.addEventListener('reverie:combat-local-update', onLocalCombatUpdate);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener('reverie:combat-local-update', onLocalCombatUpdate);
+    };
+  }, [scenePartyId, user?.id]);
+
+  // Persist lightweight fast cache for instant right-click context vitals rendering
+  useEffect(() => {
+    if (!user?.id || !scenePartyId || !linkedParty || linkedParty.id !== scenePartyId) return;
+    const editableIds =
+      assignableEntities.length > 0
+        ? assignableEntities.filter((e) => e.canEdit).map((e) => e.id)
+        : Array.from(cachedEditableIds);
+
+    writeObrFastCache({
+      userId: user.id,
+      partyId: scenePartyId,
+      partyName: linkedParty.name,
+      partyOwnerId: linkedParty.owner_id,
+      isPartyLeader,
+      vitals: Array.from(vitalsByCharId.entries()),
+      editableIds,
+      combatEncounter,
+      updatedAt: new Date().toISOString(),
+    });
+  }, [
+    user?.id,
+    scenePartyId,
+    linkedParty,
+    isPartyLeader,
+    vitalsByCharId,
+    assignableEntities,
+    cachedEditableIds,
+    combatEncounter,
+  ]);
+
+  // Keep personal NPC templates synced live from NPC Creator / personal account DB
+  useEffect(() => {
+    if (!user) return;
+    void refreshAccountNpcTemplates();
+    return subscribeAccountNpcTemplates(user.id, (npcs, meta) => {
+      setAccountNpcTemplates(npcs);
+      if (meta) {
+        setMissingNpcTable(Boolean(meta.missingNpcTable));
+        setAccountNpcSyncError(meta.status === 'synced' ? null : meta.error || null);
+      }
+    });
+  }, [user, refreshAccountNpcTemplates]);
+
+  // 4. Keep Owlbear canvas bars & combat outlines synced whenever vitals, theme, position, combat, or scene readiness changes
   useEffect(() => {
     if (!obrReady || !sceneReady) return;
-    syncCanvasTokenVitals(vitalsByCharId);
-  }, [obrReady, sceneReady, vitalsByCharId]);
+    syncCanvasTokenVitals(
+      vitalsByCharId,
+      false,
+      theme.colors,
+      universalPosition,
+      combatOutlineByEntityId
+    );
+  }, [obrReady, sceneReady, vitalsByCharId, theme.colors, universalPosition, combatOutlineByEntityId]);
 
-  // 5. Subscribe to Supabase Realtime channels for linked PCs + the linked party
-  const linkedPcIds = useMemo(() => {
+  // 5. Subscribe to shared Supabase Realtime channels for all party PCs + the linked party
+  const partyPcIdsKey = useMemo(() => {
     const ids = new Set<string>();
+    for (const entry of assignableEntities) {
+      if (entry.entityKind === 'character') {
+        ids.add(entry.id);
+      }
+    }
     for (const token of sceneTokens) {
       if (token.link?.characterId && token.link.entityKind !== 'npc') {
         ids.add(token.link.characterId);
       }
     }
-    return Array.from(ids).sort();
-  }, [sceneTokens]);
+    return Array.from(ids).sort().join(',');
+  }, [assignableEntities, sceneTokens]);
 
   useEffect(() => {
     if (!user || !scenePartyId) return;
-    const channels: RealtimeChannel[] = [];
-    const localUnsubs: Array<() => void> = [];
-    const watchedChannels = new Set<string>([`party-sync:${scenePartyId}`]);
+    const handles: Array<{ release: () => void }> = [];
+    const pcIds = partyPcIdsKey ? partyPcIdsKey.split(',').filter(Boolean) : [];
+
+    const updateCharacterRecord = (nextChar: Character) => {
+      charsByIdRef.current.set(nextChar.id, nextChar);
+      setAssignableEntities((prev) =>
+        prev.map((entry) =>
+          entry.id === nextChar.id && entry.entityKind === 'character'
+            ? {
+                ...entry,
+                name: nextChar.name || entry.name,
+                character: nextChar,
+              }
+            : entry
+        )
+      );
+      const nextVitals = extractVitalsFromCharacter(nextChar, getEntryByName);
+      setVitalsByCharId((prev) => {
+        const next = new Map(prev);
+        next.set(nextChar.id, nextVitals);
+        return next;
+      });
+    };
 
     const applyCharPatch = (
       charId: string,
@@ -495,39 +810,54 @@ export function useObrRealtimeSync() {
           ? safeCharacterData({ ...existing.data, ...payload.patch })
           : existing.data;
 
-      const nextChar: Character = {
+      updateCharacterRecord({
         ...existing,
         name: typeof payload.name === 'string' ? payload.name : existing.name,
         data: mergedData,
         updated_at: new Date().toISOString(),
-      };
-      charsByIdRef.current.set(charId, nextChar);
-      setAssignableEntities((prev) =>
-        prev.map((entry) =>
-          entry.id === charId && entry.entityKind === 'character'
-            ? {
-                ...entry,
-                name: nextChar.name || entry.name,
-                character: nextChar,
-              }
-            : entry
-        )
-      );
-      const nextVitals = extractVitalsFromCharacter(nextChar, getEntryByName);
-      setVitalsByCharId((prev) => {
-        const next = new Map(prev);
-        next.set(charId, nextVitals);
-        return next;
       });
     };
 
     const handlePartyVitals = (payload: PartyVitalsSyncPayload) => {
       if (!payload?.character_id) return;
+      const nextSnapshot = applyPartyVitalsPayload(
+        vitalsByCharIdRef.current.get(payload.character_id),
+        payload
+      );
       setVitalsByCharId((prev) => {
         const next = new Map(prev);
-        next.set(payload.character_id, applyPartyVitalsPayload(prev.get(payload.character_id), payload));
+        next.set(payload.character_id, nextSnapshot);
         return next;
       });
+
+      const existing = charsByIdRef.current.get(payload.character_id);
+      if (existing) {
+        const currentData = safeCharacterData(existing.data);
+        const nextChar: Character = {
+          ...existing,
+          name: nextSnapshot.name || existing.name,
+          data: {
+            ...currentData,
+            trackers: {
+              ...currentData.trackers,
+              vigor: nextSnapshot.vigor,
+              tvg: nextSnapshot.tvg,
+              strain: nextSnapshot.strain,
+              dp: nextSnapshot.dp,
+              ap: nextSnapshot.ap,
+            },
+          },
+          updated_at: nextSnapshot.updatedAt,
+        };
+        charsByIdRef.current.set(nextChar.id, nextChar);
+        setAssignableEntities((prev) =>
+          prev.map((entry) =>
+            entry.id === nextChar.id && entry.entityKind === 'character'
+              ? { ...entry, name: nextChar.name || entry.name, character: nextChar }
+              : entry
+          )
+        );
+      }
     };
 
     const handlePartyNpcVitals = (payload: PartyNpcVitalsSyncPayload) => {
@@ -579,15 +909,27 @@ export function useObrRealtimeSync() {
     };
 
     const handlePartyCombat = (state: CombatEncounterState) => {
-      if (!state || !Array.isArray(state.combatants)) return;
+      if (!state) return;
+      const normalized = normalizeCombatEncounter(state);
+      setCombatEncounter(normalized);
+      if (typeof window !== 'undefined' && scenePartyId) {
+        try {
+          window.localStorage.setItem(getCombatStorageKey(scenePartyId), JSON.stringify(normalized));
+        } catch {
+          // ignore
+        }
+      }
+      if (!Array.isArray(normalized.combatants)) return;
+      const timestamp = normalized.updatedAt || new Date().toISOString();
+
       setVitalsByCharId((prev) => {
         let changed = false;
         const next = new Map(prev);
-        for (const c of state.combatants) {
+        for (const c of normalized.combatants) {
           if (c.sourceCharacterId) {
             const currentSnap = next.get(c.sourceCharacterId);
             const safeVMax = Math.max(1, c.vigorMax);
-            next.set(c.sourceCharacterId, {
+            const snap: ObrVitalsSnapshot = {
               characterId: c.sourceCharacterId,
               entityKind: 'character',
               name: c.name || currentSnap?.name || 'Character',
@@ -600,13 +942,33 @@ export function useObrRealtimeSync() {
               dpMax: Math.max(1, c.dpMax),
               ap: c.ap,
               apMax: Math.max(0, c.apMax),
-              updatedAt: state.updatedAt || new Date().toISOString(),
-            });
+              updatedAt: timestamp,
+            };
+            next.set(c.sourceCharacterId, snap);
+            const existingChar = charsByIdRef.current.get(c.sourceCharacterId);
+            if (existingChar) {
+              const curData = safeCharacterData(existingChar.data);
+              charsByIdRef.current.set(c.sourceCharacterId, {
+                ...existingChar,
+                data: {
+                  ...curData,
+                  trackers: {
+                    ...curData.trackers,
+                    vigor: snap.vigor,
+                    tvg: snap.tvg,
+                    strain: snap.strain,
+                    dp: snap.dp,
+                    ap: snap.ap,
+                  },
+                },
+                updated_at: timestamp,
+              });
+            }
             changed = true;
           } else if (isPartyLeaderRef.current && c.kind === 'npc' && c.sourceNpcId) {
             const currentSnap = next.get(c.sourceNpcId);
             const safeVMax = Math.max(1, c.vigorMax);
-            next.set(c.sourceNpcId, {
+            const snap: ObrVitalsSnapshot = {
               characterId: c.sourceNpcId,
               entityKind: 'npc',
               name: c.name || currentSnap?.name || 'Creature',
@@ -619,8 +981,26 @@ export function useObrRealtimeSync() {
               dpMax: Math.max(0, c.dpMax),
               ap: c.ap,
               apMax: Math.max(0, c.apMax),
-              updatedAt: state.updatedAt || new Date().toISOString(),
-            });
+              updatedAt: timestamp,
+            };
+            next.set(c.sourceNpcId, snap);
+            const existingNpc = npcsByIdRef.current.get(c.sourceNpcId);
+            if (existingNpc) {
+              npcsByIdRef.current.set(
+                c.sourceNpcId,
+                ensureNpcTrackers({
+                  ...existingNpc,
+                  trackers: {
+                    vigor: snap.vigor,
+                    tvg: snap.tvg,
+                    strain: snap.strain,
+                    dp: snap.dp,
+                    ap: snap.ap,
+                  },
+                  updatedAt: timestamp,
+                })
+              );
+            }
             changed = true;
           }
         }
@@ -628,124 +1008,67 @@ export function useObrRealtimeSync() {
       });
     };
 
-    // Listen to character sheet patches + DB updates for linked party PCs
-    for (const charId of linkedPcIds) {
-      const charChannelName = `char-sync:${charId}`;
-      watchedChannels.add(charChannelName);
-
-      localUnsubs.push(
-        subscribeLocalRealtime(charChannelName, (event, payload, senderToken) => {
-          if (senderToken === localSenderTokenRef.current) return;
-          if (event === 'sheet:patch') {
-            applyCharPatch(charId, payload as {
-              senderId?: string;
-              patch?: Partial<CharacterData>;
-              data?: CharacterData;
-              name?: string;
-            });
-          }
-        })
-      );
-
-      const ch = supabase
-        .channel(charChannelName, { config: { broadcast: { self: false } } })
-        .on('broadcast', { event: 'sheet:patch' }, (msg) => {
-          applyCharPatch(charId, msg.payload as {
-            senderId?: string;
-            patch?: Partial<CharacterData>;
-            data?: CharacterData;
-            name?: string;
-          });
-        })
-        .on(
-          'postgres_changes',
-          { event: 'UPDATE', schema: 'public', table: 'characters', filter: `id=eq.${charId}` },
-          (payload) => {
+    for (const charId of pcIds) {
+      const charPgSpecs: PostgresChangeSpec[] = [
+        {
+          event: 'UPDATE',
+          schema: 'public',
+          table: 'characters',
+          filter: `id=eq.${charId}`,
+          handler: (payload) => {
             const updatedRow = payload.new as Character | undefined;
             if (!updatedRow?.id) return;
-            const normalizedChar: Character = {
+            updateCharacterRecord({
               ...updatedRow,
               data: safeCharacterData(updatedRow.data),
-            };
-            charsByIdRef.current.set(charId, normalizedChar);
-            setAssignableEntities((prev) =>
-              prev.map((entry) =>
-                entry.id === charId && entry.entityKind === 'character'
-                  ? {
-                      ...entry,
-                      name: normalizedChar.name || entry.name,
-                      character: normalizedChar,
-                    }
-                  : entry
-              )
-            );
-            const nextVitals = extractVitalsFromCharacter(normalizedChar, getEntryByName);
-            setVitalsByCharId((prev) => {
-              const next = new Map(prev);
-              next.set(charId, nextVitals);
-              return next;
             });
-          }
-        )
-        .subscribe();
+          },
+        },
+      ];
 
-      channels.push(ch);
+      handles.push(
+        acquireSharedChannel({
+          channelName: `char-sync:${charId}`,
+          localSenderToken: localSenderTokenRef.current,
+          getBroadcastHandlers: () => ({
+            'sheet:patch': (payload) => applyCharPatch(charId, payload),
+          }),
+          getPostgresChanges: () => charPgSpecs,
+        })
+      );
     }
 
-    // Listen to same-tab party events (from embedded PartyDetail / CombatTracker / NPC Storage)
-    const partyChannelName = `party-sync:${scenePartyId}`;
-    localUnsubs.push(
-      subscribeLocalRealtime(partyChannelName, (event, payload, senderToken) => {
-        if (senderToken === localSenderTokenRef.current) return;
-        if (event === 'party:vitals') {
-          handlePartyVitals(payload as PartyVitalsSyncPayload);
-        } else if (event === 'party:npc-vitals') {
-          handlePartyNpcVitals(payload as PartyNpcVitalsSyncPayload);
-        } else if (event === 'party:combat') {
-          handlePartyCombat(payload as CombatEncounterState);
-        } else if (event === 'party:roster') {
-          void loadReverieData();
-        }
+    handles.push(
+      acquireSharedChannel({
+        channelName: `party-sync:${scenePartyId}`,
+        localSenderToken: localSenderTokenRef.current,
+        getBroadcastHandlers: () => ({
+          'party:vitals': handlePartyVitals,
+          'party:npc-vitals': handlePartyNpcVitals,
+          'party:combat': handlePartyCombat,
+          'party:roster': () => {
+            void loadReverieData();
+          },
+          'party:npcs': () => {
+            void loadReverieData();
+          },
+        }),
       })
     );
 
-    // Re-attach if an embedded CharacterSheet/PartyDetail unmounted & released a shared channel
-    localUnsubs.push(
-      subscribeRealtimeChannelReleased((releasedName) => {
-        if (watchedChannels.has(releasedName)) {
-          setChannelEpoch((n) => n + 1);
-        }
-      })
+    void sendSharedOrEphemeralBroadcast(
+      `party-sync:${scenePartyId}`,
+      'party:combat-request',
+      { partyId: scenePartyId, senderId: clientSessionIdRef.current },
+      localSenderTokenRef.current
     );
-
-    // Listen to linked party Supabase channel
-    const partyChannel = supabase
-      .channel(partyChannelName, { config: { broadcast: { self: false } } })
-      .on('broadcast', { event: 'party:vitals' }, (msg) => {
-        handlePartyVitals(msg.payload as PartyVitalsSyncPayload);
-      })
-      .on('broadcast', { event: 'party:npc-vitals' }, (msg) => {
-        handlePartyNpcVitals(msg.payload as PartyNpcVitalsSyncPayload);
-      })
-      .on('broadcast', { event: 'party:combat' }, (msg) => {
-        handlePartyCombat(msg.payload as CombatEncounterState);
-      })
-      .on('broadcast', { event: 'party:roster' }, () => {
-        void loadReverieData();
-      })
-      .subscribe();
-
-    channels.push(partyChannel);
 
     return () => {
-      for (const unsub of localUnsubs) {
-        unsub();
-      }
-      for (const ch of channels) {
-        supabase.removeChannel(ch);
+      for (const h of handles) {
+        h.release();
       }
     };
-  }, [user, scenePartyId, linkedPcIds, getEntryByName, loadReverieData, channelEpoch]);
+  }, [user, scenePartyId, partyPcIdsKey, getEntryByName, loadReverieData]);
 
   // 6. Party Link Management
   const persistScenePartyMetadata = useCallback(async (nextPartyId: string | null) => {
@@ -786,6 +1109,27 @@ export function useObrRealtimeSync() {
     await persistScenePartyMetadata(null);
   }, [persistScenePartyMetadata]);
 
+  const setUniversalVitalsPosition = useCallback(async (nextPos: VitalsBarPosition) => {
+    universalPositionRef.current = nextPos;
+    setUniversalPositionState(nextPos);
+    writeStoredVitalsPosition(nextPos);
+    if (OBR.isAvailable && OBR.isReady) {
+      const isReady = await OBR.scene.isReady();
+      if (isReady) {
+        await OBR.scene.setMetadata({
+          [SCENE_VITALS_POSITION_META_KEY]: nextPos,
+        });
+        await syncCanvasTokenVitals(
+          vitalsByCharIdRef.current,
+          false,
+          themeColorsRef.current,
+          nextPos,
+          combatOutlineRef.current
+        );
+      }
+    }
+  }, []);
+
   // 7. Token Assignment & Canvas Actions
   const assignTokenToEntity = useCallback(
     async (
@@ -795,6 +1139,7 @@ export function useObrRealtimeSync() {
         showVitals: boolean;
         showAp: boolean;
         position: VitalsBarPosition;
+        positionMode?: VitalsPositionMode;
       }
     ) => {
       const link: TokenCharacterLink = {
@@ -805,6 +1150,7 @@ export function useObrRealtimeSync() {
         showVitals: options.showVitals,
         showAp: options.showAp,
         position: options.position,
+        positionMode: options.positionMode ?? 'default',
         updatedAt: new Date().toISOString(),
       };
 
@@ -815,7 +1161,7 @@ export function useObrRealtimeSync() {
             ? extractVitalsFromCharacter(entry.character, getEntryByName)
             : vitalsByCharIdRef.current.get(entry.id);
 
-      let nextMap = new Map(vitalsByCharIdRef.current);
+      const nextMap = new Map(vitalsByCharIdRef.current);
       if (snapshot) {
         nextMap.set(entry.id, snapshot);
         setVitalsByCharId(nextMap);
@@ -827,23 +1173,267 @@ export function useObrRealtimeSync() {
             item.metadata[TOKEN_LINK_META_KEY] = link;
           }
         });
-        if (link.showVitals) {
-          await syncCanvasTokenVitals(nextMap, true);
-        } else {
-          await removeCanvasVitalsForToken(tokenId);
-        }
+        await syncCanvasTokenVitals(
+          nextMap,
+          false,
+          themeColorsRef.current,
+          universalPositionRef.current,
+          combatOutlineRef.current
+        );
       }
     },
     [getEntryByName, scenePartyId]
   );
 
+  const createAndAssignPartyNpc = useCallback(
+    async (
+      tokenId: string,
+      template: Partial<CustomNpc> | null,
+      overrides: {
+        name?: string;
+        role?: string;
+        tier?: number;
+        vigorMax?: number;
+        strainMax?: number;
+        apMax?: number;
+        eva?: number;
+      },
+      linkOptions: {
+        showVitals: boolean;
+        showAp: boolean;
+        position: VitalsBarPosition;
+        positionMode?: VitalsPositionMode;
+      }
+    ) => {
+      if (!user || !scenePartyId || !isPartyLeaderRef.current) return;
+
+      const existingPartyNames = Array.from(npcsByIdRef.current.values()).map((n) => n.name);
+      const requestedName = overrides.name?.trim() || '';
+      const shouldNumberFromTemplate =
+        Boolean(template?.name) &&
+        (!requestedName || requestedName === template?.name?.trim());
+      const resolvedName = shouldNumberFromTemplate
+        ? getNumberedNpcInstanceName(template?.name || 'New Party NPC', existingPartyNames)
+        : requestedName || template?.name || 'New Party NPC';
+
+      const resolvedInstanceFolder = normalizeFolderName(
+        template?.defaultInstanceFolder ?? template?.folder
+      );
+      const created = createPartyNpc(scenePartyId, {
+        ...(template || {}),
+        id: undefined,
+        name: resolvedName,
+        folder: resolvedInstanceFolder,
+        defaultInstanceFolder: undefined,
+        role: overrides.role ?? template?.role ?? 'Creature',
+        tier: overrides.tier ?? template?.tier ?? 1,
+        stats: {
+          ...(template?.stats || {}),
+          vigorMax: Math.max(1, overrides.vigorMax ?? template?.stats?.vigorMax ?? 6),
+          strainMax: Math.max(1, overrides.strainMax ?? template?.stats?.strainMax ?? 6),
+          dpMax: template?.stats?.dpMax ?? 2,
+          apMax: Math.max(0, overrides.apMax ?? template?.stats?.apMax ?? 0),
+          eva: overrides.eva ?? template?.stats?.eva ?? 10,
+          acc: template?.stats?.acc ?? 0,
+          mov: template?.stats?.mov ?? 4,
+          acpMax: template?.stats?.acpMax ?? 3,
+          reactionMax: template?.stats?.reactionMax ?? 1,
+          moveActionsMax: template?.stats?.moveActionsMax ?? 1,
+          resists: template?.stats?.resists ?? '',
+          armourName: template?.stats?.armourName ?? '',
+        },
+        trackers: undefined,
+      });
+
+      await syncUpsertPartyNpcToCloud(user.id, scenePartyId, created);
+
+      npcsByIdRef.current.set(created.id, created);
+      const snapshot = extractVitalsFromNpc(created);
+      const newEntry: AssignableEntityEntry = {
+        id: created.id,
+        entityKind: 'npc',
+        name: created.name || 'Unnamed Creature',
+        subtitle: `${created.role || created.className || 'Party NPC'} · Tier ${created.tier ?? 1}`,
+        badge: 'Party NPC',
+        partyId: scenePartyId,
+        canEdit: true,
+        npc: created,
+      };
+
+      setAssignableEntities((prev) => [newEntry, ...prev.filter((e) => e.id !== created.id)]);
+      setVitalsByCharId((prev) => {
+        const next = new Map(prev);
+        next.set(created.id, snapshot);
+        return next;
+      });
+
+      const partyChannel = `party-sync:${scenePartyId}`;
+      await sendSharedOrEphemeralBroadcast(
+        partyChannel,
+        'party:npcs',
+        { party_id: scenePartyId, npc_id: created.id },
+        localSenderTokenRef.current
+      );
+      await sendSharedOrEphemeralBroadcast(
+        partyChannel,
+        'party:npc-vitals',
+        buildNpcVitalsPayload(scenePartyId, created),
+        localSenderTokenRef.current
+      );
+
+      await assignTokenToEntity(tokenId, newEntry, linkOptions);
+    },
+    [assignTokenToEntity, scenePartyId, user]
+  );
+
+  const addAccountNpcToParty = useCallback(
+    async (template: CustomNpc): Promise<CustomNpc | null> => {
+      if (!user || !scenePartyId || !isPartyLeaderRef.current) return null;
+
+      const existingPartyNames = Array.from(npcsByIdRef.current.values()).map((n) => n.name);
+      const resolvedName = getNumberedNpcInstanceName(
+        template.name || 'Party NPC',
+        existingPartyNames
+      );
+
+      const created = createPartyNpc(scenePartyId, {
+        ...template,
+        id: undefined,
+        name: resolvedName,
+        folder: normalizeFolderName(template.defaultInstanceFolder ?? template.folder),
+        defaultInstanceFolder: undefined,
+        trackers: undefined,
+      });
+
+      await syncUpsertPartyNpcToCloud(user.id, scenePartyId, created);
+
+      npcsByIdRef.current.set(created.id, created);
+      const snapshot = extractVitalsFromNpc(created);
+      const newEntry: AssignableEntityEntry = {
+        id: created.id,
+        entityKind: 'npc',
+        name: created.name || 'Unnamed Creature',
+        subtitle: `${created.role || created.className || 'Party NPC'} · Tier ${created.tier ?? 1}`,
+        badge: 'Party NPC',
+        partyId: scenePartyId,
+        canEdit: true,
+        npc: created,
+      };
+
+      setAssignableEntities((prev) => [newEntry, ...prev.filter((e) => e.id !== created.id)]);
+      setVitalsByCharId((prev) => {
+        const next = new Map(prev);
+        next.set(created.id, snapshot);
+        return next;
+      });
+
+      const partyChannel = `party-sync:${scenePartyId}`;
+      await sendSharedOrEphemeralBroadcast(
+        partyChannel,
+        'party:npcs',
+        { party_id: scenePartyId, npc_id: created.id },
+        localSenderTokenRef.current
+      );
+      await sendSharedOrEphemeralBroadcast(
+        partyChannel,
+        'party:npc-vitals',
+        buildNpcVitalsPayload(scenePartyId, created),
+        localSenderTokenRef.current
+      );
+
+      return created;
+    },
+    [scenePartyId, user]
+  );
+
+  const savePartyNpcDetails = useCallback(
+    async (nextNpc: CustomNpc): Promise<CustomNpc | null> => {
+      if (!user || !scenePartyId || !isPartyLeaderRef.current) return null;
+      const updated = ensureNpcTrackers({
+        ...nextNpc,
+        partyId: scenePartyId,
+        updatedAt: new Date().toISOString(),
+      });
+
+      npcsByIdRef.current.set(updated.id, updated);
+      const snapshot = extractVitalsFromNpc(updated);
+      const updatedEntry: AssignableEntityEntry = {
+        id: updated.id,
+        entityKind: 'npc',
+        name: updated.name || 'Unnamed Creature',
+        subtitle: `${updated.role || updated.className || 'Party NPC'} · Tier ${updated.tier ?? 1}`,
+        badge: 'Party NPC',
+        partyId: scenePartyId,
+        canEdit: true,
+        npc: updated,
+      };
+
+      setAssignableEntities((prev) => {
+        const exists = prev.some((e) => e.id === updated.id && e.entityKind === 'npc');
+        return exists
+          ? prev.map((e) => (e.id === updated.id && e.entityKind === 'npc' ? updatedEntry : e))
+          : [updatedEntry, ...prev];
+      });
+
+      const nextVitalsMap = new Map(vitalsByCharIdRef.current);
+      nextVitalsMap.set(updated.id, snapshot);
+      setVitalsByCharId(nextVitalsMap);
+
+      await syncCanvasTokenVitals(
+        nextVitalsMap,
+        false,
+        themeColorsRef.current,
+        universalPositionRef.current,
+        combatOutlineRef.current
+      );
+      await syncUpsertPartyNpcToCloud(user.id, scenePartyId, updated);
+
+      const partyChannel = `party-sync:${scenePartyId}`;
+      await sendSharedOrEphemeralBroadcast(
+        partyChannel,
+        'party:npcs',
+        { party_id: scenePartyId, npc_id: updated.id },
+        localSenderTokenRef.current
+      );
+      await sendSharedOrEphemeralBroadcast(
+        partyChannel,
+        'party:npc-vitals',
+        buildNpcVitalsPayload(scenePartyId, updated),
+        localSenderTokenRef.current
+      );
+
+      return updated;
+    },
+    [scenePartyId, user]
+  );
+
+  const saveAccountNpcDetails = useCallback(
+    async (nextNpc: CustomNpc): Promise<CustomNpc | null> => {
+      if (!user) return null;
+      const savedTarget = normalizeNpc({
+        ...nextNpc,
+        partyId: undefined,
+        updatedAt: new Date().toISOString(),
+      });
+      const nextList = upsertNpc(user.id, savedTarget);
+      setAccountNpcTemplates(nextList);
+
+      const res = await syncUpsertNpcToCloud(user.id, savedTarget);
+      setMissingNpcTable(Boolean(res.missingNpcTable));
+      setAccountNpcSyncError(res.status === 'synced' ? null : res.error || null);
+      return savedTarget;
+    },
+    [user]
+  );
+
   const updateTokenLinkOptions = useCallback(
     async (
       tokenId: string,
-      patch: Partial<Pick<TokenCharacterLink, 'showVitals' | 'showAp' | 'position'>>
+      patch: Partial<
+        Pick<TokenCharacterLink, 'showVitals' | 'showAp' | 'position' | 'positionMode'>
+      >
     ) => {
       if (!OBR.isAvailable || !OBR.isReady) return;
-      let shouldShow = true;
       await OBR.scene.items.updateItems([tokenId], (items) => {
         for (const item of items) {
           const existing = readTokenLink(item);
@@ -853,16 +1443,17 @@ export function useObrRealtimeSync() {
             ...patch,
             updatedAt: new Date().toISOString(),
           };
-          shouldShow = nextLink.showVitals;
           item.metadata[TOKEN_LINK_META_KEY] = nextLink;
         }
       });
 
-      if (shouldShow) {
-        await syncCanvasTokenVitals(vitalsByCharIdRef.current, true);
-      } else {
-        await removeCanvasVitalsForToken(tokenId);
-      }
+      await syncCanvasTokenVitals(
+        vitalsByCharIdRef.current,
+        false,
+        themeColorsRef.current,
+        universalPositionRef.current,
+        combatOutlineRef.current
+      );
     },
     []
   );
@@ -875,6 +1466,56 @@ export function useObrRealtimeSync() {
       }
     });
     await removeCanvasVitalsForToken(tokenId);
+  }, []);
+
+  const updateTokenFromLink = useCallback(async (tokenId: string) => {
+    if (!OBR.isAvailable || !OBR.isReady) return;
+    const ready = await OBR.scene.isReady();
+    if (!ready) return;
+
+    const existingItems = await OBR.scene.items.getItems<Image>([tokenId]);
+    const token = existingItems[0];
+    if (!token) return;
+
+    const link = readTokenLink(token);
+    if (!link) return;
+
+    const liveChar = charsByIdRef.current.get(link.characterId);
+    const liveNpc = npcsByIdRef.current.get(link.characterId);
+    const liveSnap = vitalsByCharIdRef.current.get(link.characterId);
+    const targetName =
+      (link.entityKind === 'npc' ? liveNpc?.name : liveChar?.name) ||
+      liveSnap?.name ||
+      link.characterName ||
+      'Character';
+
+    const updatedAt = new Date().toISOString();
+    await OBR.scene.items.updateItems<Image>([tokenId], (items) => {
+      for (const item of items) {
+        item.name = targetName;
+        if (item.text) {
+          item.text.type = 'PLAIN';
+          item.text.plainText = targetName;
+          item.text.richText = [{ type: 'paragraph', children: [{ text: targetName }] }];
+        }
+        const currentLink = readTokenLink(item);
+        if (currentLink) {
+          item.metadata[TOKEN_LINK_META_KEY] = {
+            ...currentLink,
+            characterName: targetName,
+            updatedAt,
+          };
+        }
+      }
+    });
+
+    await syncCanvasTokenVitals(
+      vitalsByCharIdRef.current,
+      false,
+      themeColorsRef.current,
+      universalPositionRef.current,
+      combatOutlineRef.current
+    );
   }, []);
 
   // 8. Two-way Vitals Adjustment (OBR -> Supabase DB / NPC Storage + Realtime + Canvas)
@@ -897,37 +1538,34 @@ export function useObrRealtimeSync() {
         const dMax = Math.max(0, ensured.stats.dpMax);
         const aMax = Math.max(0, ensured.stats.apMax);
 
-        let nextVigor = currentSnap.vigor;
-        let nextTvg = currentSnap.tvg;
-        let nextStrain = currentSnap.strain;
-        let nextDp = currentSnap.dp;
-        let nextAp = currentSnap.ap;
-
-        if (key === 'vigor') {
-          const tvgAbsorbed = amount < 0 ? Math.min(nextTvg, -amount) : 0;
-          nextTvg = Math.max(0, nextTvg - tvgAbsorbed);
-          const adjusted = amount + tvgAbsorbed;
-          nextVigor = Math.max(-vMax, Math.min(vMax, nextVigor + adjusted));
-        } else if (key === 'tvg') {
-          nextTvg = Math.max(0, nextTvg + amount);
-        } else if (key === 'strain') {
-          nextStrain = Math.max(0, Math.min(sMax * 2, nextStrain + amount));
-        } else if (key === 'dp') {
-          nextDp = Math.max(0, Math.min(dMax, nextDp + amount));
-        } else if (key === 'ap') {
-          nextAp = Math.max(0, nextAp + amount);
-        }
+        const outcome = applyVitalTrackerDelta(
+          {
+            vigor: currentSnap.vigor,
+            tvg: currentSnap.tvg,
+            strain: currentSnap.strain,
+            dp: currentSnap.dp,
+            ap: currentSnap.ap,
+          },
+          {
+            vigorMax: vMax,
+            strainMax: sMax,
+            dpMax: dMax,
+            endurance: ensured.attributes?.grt ?? 0,
+          },
+          key,
+          amount
+        );
 
         const updatedAt = new Date().toISOString();
         const nextNpc: CustomNpc = ensureNpcTrackers({
           ...ensured,
           partyId: scenePartyId,
           trackers: {
-            vigor: nextVigor,
-            tvg: nextTvg,
-            strain: nextStrain,
-            dp: nextDp,
-            ap: nextAp,
+            vigor: outcome.vigor,
+            tvg: outcome.tvg,
+            strain: outcome.strain,
+            dp: outcome.dp,
+            ap: outcome.ap,
           },
           updatedAt,
         });
@@ -945,14 +1583,14 @@ export function useObrRealtimeSync() {
           characterId: entityId,
           entityKind: 'npc',
           name: nextNpc.name || 'Unnamed Creature',
-          vigor: nextVigor,
-          tvg: nextTvg,
+          vigor: outcome.vigor,
+          tvg: outcome.tvg,
           vigorMax: vMax,
-          strain: nextStrain,
+          strain: outcome.strain,
           strainMax: sMax,
-          dp: nextDp,
+          dp: outcome.dp,
           dpMax: dMax,
-          ap: nextAp,
+          ap: outcome.ap,
           apMax: aMax,
           updatedAt,
         };
@@ -961,28 +1599,19 @@ export function useObrRealtimeSync() {
         nextVitalsMap.set(entityId, nextSnap);
         setVitalsByCharId(nextVitalsMap);
 
-        await syncCanvasTokenVitals(nextVitalsMap, true);
+        await syncCanvasTokenVitals(
+          nextVitalsMap,
+          false,
+          themeColorsRef.current,
+          universalPositionRef.current,
+          combatOutlineRef.current
+        );
         await syncUpsertPartyNpcToCloud(user.id, scenePartyId, nextNpc);
 
-        const npcPayload: PartyNpcVitalsSyncPayload = {
-          npc_id: entityId,
-          party_id: scenePartyId,
-          name: nextNpc.name,
-          vigor: nextVigor,
-          tvg: nextTvg,
-          vigorMax: vMax,
-          strain: nextStrain,
-          strainMax: sMax,
-          dp: nextDp,
-          dpMax: dMax,
-          ap: nextAp,
-          apMax: aMax,
-          updated_at: updatedAt,
-        };
-        await sendEphemeralBroadcast(
+        await sendSharedOrEphemeralBroadcast(
           `party-sync:${scenePartyId}`,
           'party:npc-vitals',
-          npcPayload,
+          buildNpcVitalsPayload(scenePartyId, nextNpc),
           localSenderTokenRef.current
         );
         return;
@@ -995,39 +1624,36 @@ export function useObrRealtimeSync() {
       const currentSnap =
         vitalsByCharIdRef.current.get(entityId) || extractVitalsFromCharacter(char, getEntryByName);
 
-      let nextVigor = currentSnap.vigor;
-      let nextTvg = currentSnap.tvg;
-      let nextStrain = currentSnap.strain;
-      let nextDp = currentSnap.dp;
-      let nextAp = currentSnap.ap;
-
       const vMax = vigorMax(currentData);
       const sMax = strainMax(currentData);
       const dMax = dpMax(currentData);
       const aMax = apMax(currentData, getEntryByName);
 
-      if (key === 'vigor') {
-        const tvgAbsorbed = amount < 0 ? Math.min(nextTvg, -amount) : 0;
-        nextTvg = Math.max(0, nextTvg - tvgAbsorbed);
-        const adjusted = amount + tvgAbsorbed;
-        nextVigor = Math.max(-vMax, Math.min(vMax, nextVigor + adjusted));
-      } else if (key === 'tvg') {
-        nextTvg = Math.max(0, nextTvg + amount);
-      } else if (key === 'strain') {
-        nextStrain = Math.max(0, Math.min(sMax * 2, nextStrain + amount));
-      } else if (key === 'dp') {
-        nextDp = Math.max(0, Math.min(dMax, nextDp + amount));
-      } else if (key === 'ap') {
-        nextAp = Math.max(0, nextAp + amount);
-      }
+      const outcome = applyVitalTrackerDelta(
+        {
+          vigor: currentSnap.vigor,
+          tvg: currentSnap.tvg,
+          strain: currentSnap.strain,
+          dp: currentSnap.dp,
+          ap: currentSnap.ap,
+        },
+        {
+          vigorMax: vMax,
+          strainMax: sMax,
+          dpMax: dMax,
+          endurance: currentData.attributes?.grt ?? 0,
+        },
+        key,
+        amount
+      );
 
       const nextTrackers: CharacterData['trackers'] = {
         ...currentData.trackers,
-        vigor: nextVigor,
-        tvg: nextTvg,
-        strain: nextStrain,
-        dp: nextDp,
-        ap: nextAp,
+        vigor: outcome.vigor,
+        tvg: outcome.tvg,
+        strain: outcome.strain,
+        dp: outcome.dp,
+        ap: outcome.ap,
       };
 
       const nextData: CharacterData = {
@@ -1054,14 +1680,14 @@ export function useObrRealtimeSync() {
         characterId: entityId,
         entityKind: 'character',
         name: nextChar.name || 'Unnamed Character',
-        vigor: nextVigor,
-        tvg: nextTvg,
+        vigor: outcome.vigor,
+        tvg: outcome.tvg,
         vigorMax: vMax,
-        strain: nextStrain,
+        strain: outcome.strain,
         strainMax: sMax,
-        dp: nextDp,
+        dp: outcome.dp,
         dpMax: dMax,
-        ap: nextAp,
+        ap: outcome.ap,
         apMax: aMax,
         updatedAt,
       };
@@ -1070,7 +1696,13 @@ export function useObrRealtimeSync() {
       nextVitalsMap.set(entityId, nextSnap);
       setVitalsByCharId(nextVitalsMap);
 
-      await syncCanvasTokenVitals(nextVitalsMap, true);
+      await syncCanvasTokenVitals(
+        nextVitalsMap,
+        false,
+        themeColorsRef.current,
+        universalPositionRef.current,
+        combatOutlineRef.current
+      );
 
       await saveAndMirrorCharacter({
         characterId: entityId,
@@ -1078,7 +1710,7 @@ export function useObrRealtimeSync() {
         updatedAt,
       });
 
-      await sendEphemeralBroadcast(
+      await sendSharedOrEphemeralBroadcast(
         `char-sync:${entityId}`,
         'sheet:patch',
         {
@@ -1089,24 +1721,10 @@ export function useObrRealtimeSync() {
       );
 
       if (scenePartyId) {
-        const vitalsPayload: PartyVitalsSyncPayload = {
-          character_id: entityId,
-          name: nextChar.name,
-          vigor: nextVigor,
-          tvg: nextTvg,
-          vigorMax: vMax,
-          strain: nextStrain,
-          strainMax: sMax,
-          dp: nextDp,
-          dpMax: dMax,
-          ap: nextAp,
-          apMax: aMax,
-          updated_at: updatedAt,
-        };
-        await sendEphemeralBroadcast(
+        await sendSharedOrEphemeralBroadcast(
           `party-sync:${scenePartyId}`,
           'party:vitals',
-          vitalsPayload,
+          buildCharacterVitalsPayload(nextChar, getEntryByName, updatedAt),
           localSenderTokenRef.current
         );
       }
@@ -1132,7 +1750,13 @@ export function useObrRealtimeSync() {
 
   const forceSyncAll = useCallback(async () => {
     await loadReverieData();
-    await syncCanvasTokenVitals(vitalsByCharIdRef.current, true);
+    await syncCanvasTokenVitals(
+      vitalsByCharIdRef.current,
+      true,
+      themeColorsRef.current,
+      universalPositionRef.current,
+      combatOutlineRef.current
+    );
   }, [loadReverieData]);
 
   return {
@@ -1147,6 +1771,8 @@ export function useObrRealtimeSync() {
     linkedTokens,
     selectedToken,
     scenePartyId,
+    universalPosition,
+    setUniversalVitalsPosition,
     linkedParty,
     isPartyLeader,
     partyLinkError,
@@ -1154,11 +1780,22 @@ export function useObrRealtimeSync() {
     disconnectParty,
     userParties,
     assignableEntities,
+    cachedEditableIds,
+    accountNpcTemplates,
+    accountNpcSyncError,
+    missingNpcTable,
+    refreshAccountNpcTemplates,
     vitalsByCharId,
+    combatOutlineByEntityId,
     loadingData,
     dataError,
     assignTokenToEntity,
+    createAndAssignPartyNpc,
+    addAccountNpcToParty,
+    savePartyNpcDetails,
+    saveAccountNpcDetails,
     updateTokenLinkOptions,
+    updateTokenFromLink,
     unlinkToken,
     adjustEntityVital,
     forceSyncAll,

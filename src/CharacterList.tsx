@@ -12,6 +12,27 @@ import {
   findMissingCompendiumReferences,
   parseCharacterSheetExport,
 } from './utils/characterSheetTransfer';
+import {
+  ALL_FOLDER_FILTER,
+  clearFolderOnItems,
+  collectFolders,
+  countUnfiledItems,
+  filterByFolder,
+  moveItemToFolder,
+  normalizeFolderName,
+  readRememberedCharacterFolder,
+  renameFolderOnItems,
+  resolveAvailableFolderSelection,
+  writeRememberedCharacterFolder,
+  type FolderFilter,
+  type FolderSummary,
+} from './utils/folderOrganizer';
+import {
+  FolderAssignControl,
+  FolderBar,
+  FolderMoveControl,
+  getFolderDragProps,
+} from './components/common/FolderBar';
 import { useCompendium } from './CompendiumContext';
 import { Tooltip } from './components/sheet/utils';
 import {
@@ -36,12 +57,18 @@ import {
 
 function CharacterIdentityShowcase({
   char,
+  folders,
+  onChangeFolder,
+  onCreateFolder,
   onOpenSheet,
   onRename,
   onDelete,
   onCloseMobile,
 }: {
   char: Character;
+  folders: FolderSummary[];
+  onChangeFolder: (c: Character, folder: string | undefined) => void;
+  onCreateFolder: (name: string) => void;
   onOpenSheet: (id: string) => void;
   onRename: (e: React.MouseEvent, c: Character) => void;
   onDelete: (e: React.MouseEvent, id: string) => void;
@@ -318,6 +345,18 @@ function CharacterIdentityShowcase({
         )}
       </div>
 
+      {/* Folder Assignment */}
+      <div className="rev-inset px-3 py-2">
+        <FolderAssignControl
+          value={data.folder}
+          folders={folders}
+          onChange={(nextFolder) => onChangeFolder(char, nextFolder)}
+          onCreateFolder={onCreateFolder}
+          label="Folder"
+          compact
+        />
+      </div>
+
       {/* SECTION 6: Showcase Actions */}
       <div className="flex items-center gap-2 pt-1">
         <button
@@ -368,9 +407,15 @@ export default function CharacterList({
   const { getEntryByName, loading: compendiumLoading } = useCompendium();
   const { askConfirm, confirmDialog } = useConfirm();
 
+  const [selectedFolder, setSelectedFolder] = useState<FolderFilter>(
+    () => readRememberedCharacterFolder(userId) ?? ALL_FOLDER_FILTER
+  );
+  const [emptyFolders, setEmptyFolders] = useState<string[]>([]);
+
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
   const [newCharName, setNewCharName] = useState('');
   const [newCharLevel, setNewCharLevel] = useState<number>(0);
+  const [newCharFolder, setNewCharFolder] = useState<string | undefined>(undefined);
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
 
@@ -404,7 +449,11 @@ export default function CharacterList({
     setLoading(false);
   }
 
-  useEffect(() => { load(); }, []);
+  useEffect(() => {
+    setSelectedFolder(readRememberedCharacterFolder(userId) ?? ALL_FOLDER_FILTER);
+    setEmptyFolders([]);
+    load();
+  }, [userId]);
 
   async function handleImportFile(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.currentTarget.files?.[0];
@@ -421,6 +470,11 @@ export default function CharacterList({
 
       const imported = parseCharacterSheetExport(await file.text());
       const importedData = safeCharacterData(imported.data);
+      const assignedFolder =
+        normalizeFolderName(importedData.folder) ?? normalizeFolderName(activeFolderFilter);
+      if (assignedFolder) {
+        importedData.folder = assignedFolder;
+      }
       delete importedData.allowedEditors;
       const now = new Date().toISOString();
       const normalized = normalizeCharacter({
@@ -450,6 +504,13 @@ export default function CharacterList({
       const importedCharacter = data as Character;
       setChars((current) => [importedCharacter, ...current]);
       setSelectedCharId(importedCharacter.id);
+      if (
+        assignedFolder &&
+        activeFolderFilter !== ALL_FOLDER_FILTER &&
+        activeFolderFilter.toLowerCase() !== assignedFolder.toLowerCase()
+      ) {
+        handleSelectFolder(assignedFolder);
+      }
       setImportNotice(
         missingReferences.length
           ? `Imported "${importedCharacter.name}". These selections could not be resolved from the current database compendium: ${missingReferences.join(', ')}.`
@@ -484,6 +545,10 @@ export default function CharacterList({
 
     charData.trackers.vigor = 5 + tier;
     charData.trackers.dp = 2 + Math.min(Math.max(0, tier - 1), 4);
+    const resolvedNewFolder = normalizeFolderName(newCharFolder);
+    if (resolvedNewFolder) {
+      charData.folder = resolvedNewFolder;
+    }
 
     const { data, error: insertError } = await supabase
       .from('characters')
@@ -573,9 +638,137 @@ export default function CharacterList({
     setRenamingChar(null);
   }
 
+  const getCharacterFolder = (c: Character) => normalizeFolderName(c.data?.folder);
+  const withCharacterFolder = (c: Character, folder: string | undefined): Character => ({
+    ...c,
+    data: safeCharacterData({ ...c.data, folder }),
+  });
+
+  const folders = useMemo(
+    () => collectFolders(chars, getCharacterFolder, emptyFolders),
+    [chars, emptyFolders]
+  );
+  const unfiledCount = useMemo(
+    () => countUnfiledItems(chars, getCharacterFolder),
+    [chars]
+  );
+  const activeFolderFilter = useMemo(
+    () => resolveAvailableFolderSelection(selectedFolder, chars, getCharacterFolder, emptyFolders),
+    [selectedFolder, chars, emptyFolders]
+  );
+  const filteredChars = useMemo(
+    () => filterByFolder(chars, activeFolderFilter, getCharacterFolder),
+    [chars, activeFolderFilter]
+  );
+
+  // Sync remembered folder if loaded character list no longer has the previously stored folder
+  useEffect(() => {
+    if (loading || error) return;
+    if (activeFolderFilter !== selectedFolder) {
+      setSelectedFolder(activeFolderFilter);
+      writeRememberedCharacterFolder(userId, activeFolderFilter);
+    }
+  }, [loading, error, activeFolderFilter, selectedFolder, userId]);
+
+  const handleSelectFolder = (folder: FolderFilter) => {
+    setSelectedFolder(folder);
+    writeRememberedCharacterFolder(userId, folder);
+  };
+
+  const handleCreateFolder = (name: string) => {
+    const normalized = normalizeFolderName(name);
+    if (!normalized) return;
+    setEmptyFolders((prev) =>
+      prev.some((f) => f.toLowerCase() === normalized.toLowerCase()) ? prev : [...prev, normalized]
+    );
+  };
+
+  const handleRenameFolder = async (oldName: string, newName: string) => {
+    const { nextItems, changedItems, resolvedName } = renameFolderOnItems(
+      chars,
+      oldName,
+      newName,
+      getCharacterFolder,
+      withCharacterFolder
+    );
+    if (!resolvedName) return;
+
+    setEmptyFolders((prev) =>
+      prev
+        .map((f) => (f.toLowerCase() === oldName.toLowerCase() ? resolvedName : f))
+        .filter((f, idx, arr) => arr.findIndex((x) => x.toLowerCase() === f.toLowerCase()) === idx)
+    );
+    if (activeFolderFilter.toLowerCase() === oldName.toLowerCase()) {
+      handleSelectFolder(resolvedName);
+    }
+    if (changedItems.length > 0) {
+      setChars(nextItems);
+      await Promise.all(
+        changedItems.map((item) =>
+          saveAndMirrorCharacter({
+            characterId: item.id,
+            data: item.data,
+          })
+        )
+      );
+    }
+  };
+
+  const handleDeleteFolder = async (folderName: string) => {
+    const { nextItems, changedItems } = clearFolderOnItems(
+      chars,
+      folderName,
+      getCharacterFolder,
+      withCharacterFolder
+    );
+    setEmptyFolders((prev) => prev.filter((f) => f.toLowerCase() !== folderName.toLowerCase()));
+    handleSelectFolder(ALL_FOLDER_FILTER);
+    if (changedItems.length > 0) {
+      setChars(nextItems);
+      await Promise.all(
+        changedItems.map((item) =>
+          saveAndMirrorCharacter({
+            characterId: item.id,
+            data: item.data,
+          })
+        )
+      );
+    }
+  };
+
+  const handleMoveCharacterToFolder = async (charId: string, nextFolder: string | undefined) => {
+    const { nextItems, changedItem } = moveItemToFolder(
+      chars,
+      charId,
+      nextFolder,
+      (item) => item.id,
+      getCharacterFolder,
+      withCharacterFolder
+    );
+    if (!changedItem) return;
+    setChars(nextItems);
+    const { error: updateErr, updatedAt } = await saveAndMirrorCharacter({
+      characterId: changedItem.id,
+      data: changedItem.data,
+    });
+    if (updateErr) {
+      setError(updateErr.message);
+      load();
+      return;
+    }
+    setChars((prev) =>
+      prev.map((item) =>
+        item.id === changedItem.id ? { ...item, data: changedItem.data, updated_at: updatedAt } : item
+      )
+    );
+  };
+
+  const handleChangeCharacterFolder = (char: Character, nextFolder: string | undefined) =>
+    handleMoveCharacterToFolder(char.id, nextFolder);
+
   const selectedChar = useMemo(
-    () => chars.find((c) => c.id === selectedCharId) || chars[0] || null,
-    [chars, selectedCharId]
+    () => filteredChars.find((c) => c.id === selectedCharId) || filteredChars[0] || null,
+    [filteredChars, selectedCharId]
   );
 
   return (
@@ -611,6 +804,7 @@ export default function CharacterList({
             onClick={() => {
               setNewCharName('');
               setNewCharLevel(0);
+              setNewCharFolder(normalizeFolderName(activeFolderFilter));
               setCreateError(null);
               setIsCreateModalOpen(true);
             }}
@@ -654,7 +848,13 @@ export default function CharacterList({
             No characters yet. Create one to begin.
           </p>
           <button
-            onClick={() => setIsCreateModalOpen(true)}
+            onClick={() => {
+              setNewCharName('');
+              setNewCharLevel(0);
+              setNewCharFolder(normalizeFolderName(activeFolderFilter));
+              setCreateError(null);
+              setIsCreateModalOpen(true);
+            }}
             className="mt-2 text-xs font-bold uppercase tracking-wider underline underline-offset-4"
             style={{ color: 'var(--rev-accent-text)' }}
           >
@@ -663,91 +863,133 @@ export default function CharacterList({
         </div>
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          {/* Left Column (~2/3 on desktop): Minimalist Character List */}
+          {/* Left Column (~2/3 on desktop): Folder Bar + Minimalist Character List */}
           <div className="lg:col-span-8 flex flex-col gap-2 min-w-0">
-            {chars.map((c) => {
-              const identity = c.data?.identity || {};
-              const progression = c.data?.progression || { level: 0, tier: 0 };
-              const summaryParts = [
-                `Tier ${progression.tier} · Lvl ${progression.level}`,
-                identity.className,
-                identity.origin,
-              ].filter(Boolean);
-              const href = `?character=${encodeURIComponent(c.id)}`;
-              const isSelected = selectedChar?.id === c.id;
+            <div className="sheet-panel p-3">
+              <FolderBar
+                folders={folders}
+                totalCount={chars.length}
+                unfiledCount={unfiledCount}
+                selectedFolder={activeFolderFilter}
+                onSelectFolder={handleSelectFolder}
+                onCreateFolder={handleCreateFolder}
+                onRenameFolder={handleRenameFolder}
+                onDeleteFolder={handleDeleteFolder}
+                onDropItemToFolder={handleMoveCharacterToFolder}
+              />
+            </div>
 
-              return (
-                <div
-                  key={c.id}
-                  onClick={() => {
-                    setSelectedCharId(c.id);
-                    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
-                      setMobileShowcaseOpen(true);
-                    }
-                  }}
-                  onDoubleClick={() => onSelect(c.id)}
-                  className="sheet-panel px-4 py-3 flex items-center justify-between gap-3 cursor-pointer transition-all hover:bg-white/[0.03]"
-                  style={{
-                    borderColor: isSelected ? 'var(--rev-accent-border)' : undefined,
-                    backgroundColor: isSelected ? 'var(--rev-accent-soft)' : undefined,
-                  }}
-                >
-                  <div className="min-w-0 flex-1 flex flex-col sm:flex-row sm:items-baseline sm:gap-3">
-                    <span
-                      className="font-spectral font-bold text-lg truncate"
-                      style={{ color: isSelected ? 'var(--rev-text-bright)' : 'var(--rev-text)' }}
-                    >
-                      {c.name || 'Unnamed Character'}
-                    </span>
-                    <span
-                      className="text-xs truncate tabular-nums"
-                      style={{ color: 'var(--rev-text-muted)' }}
-                    >
-                      {summaryParts.join(' · ')}
-                    </span>
-                  </div>
+            {filteredChars.length === 0 ? (
+              <div className="sheet-panel p-8 text-center text-sm italic" style={{ color: 'var(--rev-text-muted)' }}>
+                No characters in this folder yet. Assign an existing character or create a new one here.
+              </div>
+            ) : (
+              filteredChars.map((c) => {
+                const identity = c.data?.identity || {};
+                const progression = c.data?.progression || { level: 0, tier: 0 };
+                const charFolder = getCharacterFolder(c);
+                const summaryParts = [
+                  `Tier ${progression.tier} · Lvl ${progression.level}`,
+                  identity.className,
+                  identity.origin,
+                ].filter(Boolean);
+                const href = `?character=${encodeURIComponent(c.id)}`;
+                const isSelected = selectedChar?.id === c.id;
 
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={(e) => openRenameModal(e, c)}
-                      title="Rename character"
-                      aria-label="Rename character"
-                      className="rev-icon-btn rev-icon-btn-edit"
-                    >
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                        <path d="M12 20h9" />
-                        <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
-                      </svg>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={(e) => remove(e, c.id)}
-                      title="Delete character"
-                      aria-label="Delete character"
-                      className="rev-icon-btn rev-icon-btn-danger text-lg"
-                    >
-                      ×
-                    </button>
-                    <a
-                      href={href}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
-                          return;
-                        }
-                        e.preventDefault();
-                        onSelect(c.id);
-                      }}
-                      className="ml-1 px-2.5 py-1 rounded text-xs font-bold uppercase tracking-wider no-underline transition-colors hover:bg-white/10"
-                      style={{ color: 'var(--rev-accent-text)' }}
-                    >
-                      Open →
-                    </a>
+                return (
+                  <div
+                    key={c.id}
+                    {...getFolderDragProps(c.id)}
+                    onClick={() => {
+                      setSelectedCharId(c.id);
+                      if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+                        setMobileShowcaseOpen(true);
+                      }
+                    }}
+                    onDoubleClick={() => onSelect(c.id)}
+                    className="sheet-panel px-4 py-3 flex items-center justify-between gap-3 cursor-pointer transition-all hover:bg-white/[0.03]"
+                    style={{
+                      borderColor: isSelected ? 'var(--rev-accent-border)' : undefined,
+                      backgroundColor: isSelected ? 'var(--rev-accent-soft)' : undefined,
+                    }}
+                  >
+                    <div className="min-w-0 flex-1 flex flex-col sm:flex-row sm:items-baseline sm:gap-3">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className="font-spectral font-bold text-lg truncate"
+                          style={{ color: isSelected ? 'var(--rev-text-bright)' : 'var(--rev-text)' }}
+                        >
+                          {c.name || 'Unnamed Character'}
+                        </span>
+                        {charFolder && activeFolderFilter === ALL_FOLDER_FILTER && (
+                          <span
+                            className="text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded border shrink-0"
+                            style={{
+                              borderColor: 'var(--rev-border)',
+                              backgroundColor: 'var(--rev-surface-inset)',
+                              color: 'var(--rev-text-muted)',
+                            }}
+                          >
+                            {charFolder}
+                          </span>
+                        )}
+                      </div>
+                      <span
+                        className="text-xs truncate tabular-nums"
+                        style={{ color: 'var(--rev-text-muted)' }}
+                      >
+                        {summaryParts.join(' · ')}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <FolderMoveControl
+                        value={charFolder}
+                        folders={folders}
+                        onCreateFolder={handleCreateFolder}
+                        onChange={(folder) => handleMoveCharacterToFolder(c.id, folder)}
+                      />
+                      <button
+                        type="button"
+                        onClick={(e) => openRenameModal(e, c)}
+                        title="Rename character"
+                        aria-label="Rename character"
+                        className="rev-icon-btn rev-icon-btn-edit"
+                      >
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                          <path d="M12 20h9" />
+                          <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
+                        </svg>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => remove(e, c.id)}
+                        title="Delete character"
+                        aria-label="Delete character"
+                        className="rev-icon-btn rev-icon-btn-danger text-lg"
+                      >
+                        ×
+                      </button>
+                      <a
+                        href={href}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+                            return;
+                          }
+                          e.preventDefault();
+                          onSelect(c.id);
+                        }}
+                        className="ml-1 px-2.5 py-1 rounded text-xs font-bold uppercase tracking-wider no-underline transition-colors hover:bg-white/10"
+                        style={{ color: 'var(--rev-accent-text)' }}
+                      >
+                        Open →
+                      </a>
+                    </div>
                   </div>
-                </div>
-              );
-            })}
+                );
+              })
+            )}
           </div>
 
           {/* Right Column (~1/3 on desktop): Identity Showcase */}
@@ -755,6 +997,9 @@ export default function CharacterList({
             {selectedChar ? (
               <CharacterIdentityShowcase
                 char={selectedChar}
+                folders={folders}
+                onChangeFolder={handleChangeCharacterFolder}
+                onCreateFolder={handleCreateFolder}
                 onOpenSheet={onSelect}
                 onRename={openRenameModal}
                 onDelete={remove}
@@ -780,6 +1025,9 @@ export default function CharacterList({
           >
             <CharacterIdentityShowcase
               char={selectedChar}
+              folders={folders}
+              onChangeFolder={handleChangeCharacterFolder}
+              onCreateFolder={handleCreateFolder}
               onOpenSheet={(id) => {
                 setMobileShowcaseOpen(false);
                 onSelect(id);
@@ -855,6 +1103,16 @@ export default function CharacterList({
                     disabled={creating}
                   />
                 </label>
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <FolderAssignControl
+                  value={newCharFolder}
+                  folders={folders}
+                  onChange={setNewCharFolder}
+                  onCreateFolder={handleCreateFolder}
+                  label="Folder"
+                />
               </div>
 
               <div className="flex gap-3 w-full mt-2">

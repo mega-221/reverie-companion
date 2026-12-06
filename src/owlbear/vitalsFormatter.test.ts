@@ -2,11 +2,16 @@ import { describe, expect, it } from 'vitest';
 import { defaultCharacterData } from '../defaults';
 import type { Character } from '../types';
 import { createPartyNpc } from '../utils/npcStorage';
+import type { CombatEncounterState } from '../types';
 import {
+  OBR_CANVAS_LABEL_FONT,
+  OBR_CANVAS_VALUE_FONT,
   TVG_SEGMENT_HEX,
   UNFILLED_SEGMENT_HEX,
   applyPartyNpcVitalsPayload,
   applyPartyVitalsPayload,
+  computeCombatOutlineMap,
+  computeVitalsSignature,
   extractVitalsFromCharacter,
   extractVitalsFromNpc,
   formatAllVitalsForToken,
@@ -16,11 +21,11 @@ import {
 } from './vitalsFormatter';
 
 describe('vitalsFormatter', () => {
-  it('formats standard Vigor with TVG extensions matching VitalsCard', () => {
+  it('formats standard Vigor with TVG extensions and combined total valueText', () => {
     const bar = formatVitalBar('vigor', 5, 6, 2);
     expect(bar.shortLabel).toBe('VG');
     expect(bar.titleColor).toBe(TVG_SEGMENT_HEX);
-    expect(bar.valueText).toBe('5+2/6');
+    expect(bar.valueText).toBe('7/6');
     expect(bar.totalBars).toBe(8);
     expect(bar.segments.slice(0, 5).every((s) => s.filled && s.color === '#ef4444')).toBe(true);
     expect(bar.segments[5]).toEqual({
@@ -42,16 +47,25 @@ describe('vitalsFormatter', () => {
     expect(fatal.segments.every((s) => s.filled && s.color === '#000000')).toBe(true);
   });
 
-  it('formats Strain overflow from left to right in purple', () => {
+  it('formats Strain overflow from left to right in purple without adding extra bars', () => {
     const over = formatVitalBar('strain', 8, 6);
     expect(over.shortLabel).toBe('SN');
     expect(over.titleColor).toBe('#60a5fa');
+    expect(over.totalBars).toBe(6);
+    expect(over.segments).toHaveLength(6);
     expect(over.segments.slice(0, 2).every((s) => s.filled && s.isOverflow && s.color === '#a855f7')).toBe(true);
     expect(over.segments.slice(2, 6).every((s) => s.filled && !s.isOverflow && s.color === '#3b82f6')).toBe(true);
 
     const doubleOver = formatVitalBar('strain', 12, 6);
     expect(doubleOver.titleColor).toBe('#c084fc');
+    expect(doubleOver.totalBars).toBe(6);
     expect(doubleOver.segments.every((s) => s.filled && s.color === '#9333ea')).toBe(true);
+
+    const continuousOver = formatVitalBar('strain', 35, 30);
+    expect(continuousOver.useContinuousFallback).toBe(true);
+    expect(continuousOver.totalBars).toBe(30);
+    expect(continuousOver.fillRatio).toBe(1);
+    expect(continuousOver.overflowRatio).toBeCloseTo(5 / 30);
   });
 
   it('transitions Destiny from gold to cyan when full', () => {
@@ -152,5 +166,53 @@ describe('vitalsFormatter', () => {
     expect(updated.vigor).toBe(4);
     expect(updated.tvg).toBe(2);
     expect(updated.ap).toBe(1);
+  });
+
+  it('uses app serif fonts on OBR canvas elements and invalidates signatures on theme change', () => {
+    expect(OBR_CANVAS_LABEL_FONT).toContain('Cinzel');
+    expect(OBR_CANVAS_VALUE_FONT).toContain('Lora');
+
+    const snapshot = extractVitalsFromNpc(createPartyNpc('party-1', { name: 'Scout' }));
+    const link = {
+      characterId: snapshot.characterId,
+      characterName: snapshot.name,
+      entityKind: 'npc' as const,
+      showVitals: true,
+      showAp: true,
+      position: 'bottom' as const,
+      updatedAt: '',
+    };
+
+    const sigLight = computeVitalsSignature(snapshot, link, '150x150@150', 'theme-a');
+    const sigDark = computeVitalsSignature(snapshot, link, '150x150@150', 'theme-b');
+    expect(sigLight).not.toBe(sigDark);
+
+    const sigActive = computeVitalsSignature(snapshot, link, '150x150@150', 'theme-a', 'bottom', 'active');
+    expect(sigLight).not.toBe(sigActive);
+  });
+
+  it('computes active (green), pending (cyan), and none outlines from active combat state', () => {
+    const encounter = {
+      id: 'combat-1',
+      active: true,
+      round: 1,
+      activeSide: 'ally',
+      activeCombatantId: 'comb-pc-1',
+      combatants: [
+        { id: 'comb-pc-1', kind: 'pc', sourceCharacterId: 'char-1', hasActed: false },
+        { id: 'comb-pc-2', kind: 'pc', sourceCharacterId: 'char-2', hasActed: true },
+        { id: 'comb-npc-1', kind: 'npc', sourceNpcId: 'npc-1', hasActed: false },
+      ],
+      logs: [],
+      updatedAt: '2026-01-01T00:00:00Z',
+    } as unknown as CombatEncounterState;
+
+    const map = computeCombatOutlineMap(encounter);
+    expect(map.get('char-1')).toBe('active');
+    expect(map.get('char-2')).toBe('none');
+    expect(map.get('npc-1')).toBe('pending');
+
+    const inactive = computeCombatOutlineMap({ ...encounter, active: false });
+    expect(inactive.size).toBe(0);
   });
 });
