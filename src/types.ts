@@ -91,6 +91,8 @@ export type PartyVitalsSyncPayload = {
 export type ConstructAbility = {
   name: string;
   type: string;
+  speed?: string;
+  range?: string;
   snCost: number;
   dmg: string;
   acc: string;
@@ -103,8 +105,10 @@ export type ConstructSpec = {
   apMax: number;
   vigorMax: number;
   dmg: string;
+  range?: string;
   mov: number;
   burden: number;
+  acpMax?: number;
   abilities: ConstructAbility[];
 };
 
@@ -112,6 +116,7 @@ export type ConstructState = {
   vigor: number;
   tvg: number;
   ap: number;
+  acp?: number;
 };
 
 export type InventoryItem = {
@@ -364,7 +369,7 @@ export type CombatEquipmentItem = {
 export type CombatAbility = {
   id: string;
   name: string;
-  sourceKind: 'basic' | 'class' | 'discipline' | 'equipment' | 'npc';
+  sourceKind: 'basic' | 'class' | 'discipline' | 'equipment' | 'npc' | 'construct';
   type: 'attack' | 'defensive' | 'utility' | 'passive';
   speed?: string;
   upkeep?: string;
@@ -382,9 +387,12 @@ export type CombatAbility = {
 export type Combatant = {
   id: string;
   side: CombatantSide;
-  kind: 'pc' | 'npc';
+  kind: 'pc' | 'npc' | 'construct';
   sourceCharacterId?: string;
   sourceNpcId?: string;
+  ownerCharacterId?: string;
+  constructItemId?: string;
+  range?: string;
   name: string;
   subtitle: string;
   tier: number;

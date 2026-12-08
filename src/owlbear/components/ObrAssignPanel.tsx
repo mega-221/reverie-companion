@@ -844,11 +844,7 @@ export default function ObrAssignPanel({
         {showVitals && (
           <>
             <label className="flex items-center justify-between text-xs text-zinc-300 cursor-pointer">
-              <span>
-                {selectedEntry?.entityKind === 'construct'
-                  ? 'Show Action Points (AP) Corner Counter'
-                  : 'Show Armour (AP) Corner Counter'}
-              </span>
+              <span>Show Armour (AP) Corner Counter</span>
               <input
                 type="checkbox"
                 checked={showAp}

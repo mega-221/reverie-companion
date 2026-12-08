@@ -85,6 +85,22 @@ html {
   scrollbar-gutter: stable;
 }
 
+html.obr-html {
+  overflow-y: auto;
+  scrollbar-gutter: auto;
+}
+
+html.obr-context-vitals,
+html.obr-context-vitals body,
+html.obr-context-vitals #obr-root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  scrollbar-gutter: auto;
+}
+
 @layer components {
   .sheet-panel {
     background-color: var(--rev-surface);

@@ -38,6 +38,7 @@ import {
   buildNpcVitalsPayload,
 } from '../utils/vitalMath';
 import {
+  buildConstructEntityId,
   getEquippedConstructs,
   parseConstructEntityId,
   updateCharacterConstructVital,
@@ -1004,7 +1005,7 @@ export function useObrRealtimeSync() {
         let changed = false;
         const next = new Map(prev);
         for (const c of normalized.combatants) {
-          if (c.sourceCharacterId) {
+          if (c.kind === 'pc' && c.sourceCharacterId) {
             const currentSnap = next.get(c.sourceCharacterId);
             const safeVMax = Math.max(1, c.vigorMax);
             const snap: ObrVitalsSnapshot = {
@@ -1039,6 +1040,49 @@ export function useObrRealtimeSync() {
                     ap: snap.ap,
                   },
                 },
+                updated_at: timestamp,
+              });
+            }
+            changed = true;
+          } else if (c.kind === 'construct' && c.ownerCharacterId && c.constructItemId) {
+            const constructEntityId = buildConstructEntityId(c.ownerCharacterId, c.constructItemId);
+            const currentSnap = next.get(constructEntityId);
+            const safeVMax = Math.max(1, c.vigorMax);
+            const snap: ObrVitalsSnapshot = {
+              characterId: constructEntityId,
+              entityKind: 'construct',
+              name: c.name || currentSnap?.name || 'Construct',
+              vigor: Math.min(safeVMax, c.vigor),
+              tvg: Math.max(c.tmv ?? 0, Math.max(0, c.vigor - safeVMax)),
+              vigorMax: safeVMax,
+              strain: 0,
+              strainMax: 0,
+              dp: 0,
+              dpMax: 0,
+              ap: Math.max(0, c.ap),
+              apMax: Math.max(0, c.apMax),
+              updatedAt: timestamp,
+            };
+            next.set(constructEntityId, snap);
+            const ownerChar = charsByIdRef.current.get(c.ownerCharacterId);
+            if (ownerChar) {
+              const curData = safeCharacterData(ownerChar.data);
+              const nextItems = (curData.items || []).map((item) =>
+                item.id === c.constructItemId
+                  ? {
+                      ...item,
+                      constructState: {
+                        vigor: snap.vigor,
+                        tvg: snap.tvg,
+                        ap: snap.ap,
+                        acp: Math.max(0, Math.min(c.acpMax, c.acpRemaining)),
+                      },
+                    }
+                  : item
+              );
+              charsByIdRef.current.set(c.ownerCharacterId, {
+                ...ownerChar,
+                data: { ...curData, items: nextItems },
                 updated_at: timestamp,
               });
             }

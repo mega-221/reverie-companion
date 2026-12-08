@@ -17,19 +17,23 @@ import {
 } from './constructs';
 
 describe('constructs', () => {
-  it('defines Dragonfly Construct with exact stats, Flamethrower ability, and AP spent by default', () => {
+  it('defines Dragonfly Construct with exact stats, Flamethrower ability, full Armour AP, and spent ACP by default', () => {
     expect(DRAGONFLY_CONSTRUCT_SPEC).toEqual({
       name: 'Dragonfly Construct',
       eva: 12,
       apMax: 1,
       vigorMax: 8,
       dmg: '1',
+      range: 'C',
       mov: 4,
       burden: 0,
+      acpMax: 3,
       abilities: [
         {
           name: 'Flamethrower',
           type: 'Ranged Attack',
+          range: 'C',
+          speed: '>',
           snCost: 0,
           dmg: '+0',
           acc: '+0',
@@ -42,17 +46,24 @@ describe('constructs', () => {
     expect(initial).toEqual({
       vigor: 8,
       tvg: 0,
-      ap: 0,
+      ap: 1,
+      acp: 0,
     });
 
     expect(BUILTIN_CONSTRUCT_ENTRIES.some((e) => e.name === 'Dragonfly Construct' && e.type === 'item')).toBe(true);
     expect(isConstructItem('Dragonfly Construct')).toBe(true);
     expect(getConstructSpec('Dragonfly Construct')?.eva).toBe(12);
+    expect(getConstructSpec('Dragonfly Construct')?.range).toBe('C');
   });
 
-  it('tracks VG, TVG overflow damage absorption, and AP granting/spending', () => {
+  it('tracks VG, TVG overflow damage absorption, Armour AP, and Echo ACP granting/spending', () => {
     const item = buildConstructInventoryItem(DRAGONFLY_CONSTRUCT_SPEC, { id: 'df-1' });
-    expect(getConstructState(item, DRAGONFLY_CONSTRUCT_SPEC)).toEqual({ vigor: 8, tvg: 0, ap: 0 });
+    expect(getConstructState(item, DRAGONFLY_CONSTRUCT_SPEC)).toEqual({
+      vigor: 8,
+      tvg: 0,
+      ap: 1,
+      acp: 0,
+    });
 
     const withTvg = adjustConstructState(
       getConstructState(item, DRAGONFLY_CONSTRUCT_SPEC),
@@ -64,13 +75,35 @@ describe('constructs', () => {
 
     // Damage consumes TVG first before Vigor
     const afterHit = adjustConstructState(withTvg, DRAGONFLY_CONSTRUCT_SPEC, 'vigor', -3);
-    expect(afterHit).toEqual({ vigor: 7, tvg: 0, ap: 0 });
+    expect(afterHit).toEqual({ vigor: 7, tvg: 0, ap: 1, acp: 0 });
 
-    // Granting AP via Echo ability and spending back down
-    const grantedAp = adjustConstructState(afterHit, DRAGONFLY_CONSTRUCT_SPEC, 'ap', 1);
-    expect(grantedAp.ap).toBe(1);
-    const spentAp = adjustConstructState(grantedAp, DRAGONFLY_CONSTRUCT_SPEC, 'ap', -5);
-    expect(spentAp.ap).toBe(0);
+    // Break Armour AP
+    const brokenAp = adjustConstructState(afterHit, DRAGONFLY_CONSTRUCT_SPEC, 'ap', -1);
+    expect(brokenAp.ap).toBe(0);
+
+    // Granting ACP via Echo ability and spending back down
+    const grantedAcp = adjustConstructState(brokenAp, DRAGONFLY_CONSTRUCT_SPEC, 'acp', 2);
+    expect(grantedAcp.acp).toBe(2);
+    const spentAcp = adjustConstructState(grantedAcp, DRAGONFLY_CONSTRUCT_SPEC, 'acp', -5);
+    expect(spentAcp.acp).toBe(0);
+  });
+
+  it('migrates legacy constructState missing acp field with full Armour AP and 0 ACP', () => {
+    const legacyItem = buildConstructInventoryItem(DRAGONFLY_CONSTRUCT_SPEC, {
+      id: 'df-legacy',
+      constructState: { vigor: 6, tvg: 1, ap: 0 } as unknown as {
+        vigor: number;
+        tvg: number;
+        ap: number;
+        acp: number;
+      },
+    });
+    expect(getConstructState(legacyItem, DRAGONFLY_CONSTRUCT_SPEC)).toEqual({
+      vigor: 6,
+      tvg: 1,
+      ap: 1,
+      acp: 0,
+    });
   });
 
   it('discovers equipped constructs and updates per-instance vitals on CharacterData', () => {
@@ -91,23 +124,23 @@ describe('constructs', () => {
     const equipped = getEquippedConstructs(char);
     expect(equipped).toHaveLength(1);
     expect(equipped[0].entityId).toBe(buildConstructEntityId('char-123', 'construct-item-1'));
-    expect(equipped[0].state).toEqual({ vigor: 8, tvg: 0, ap: 0 });
+    expect(equipped[0].state).toEqual({ vigor: 8, tvg: 0, ap: 1, acp: 0 });
 
     expect(parseConstructEntityId(equipped[0].entityId)).toEqual({
       ownerCharId: 'char-123',
       itemId: 'construct-item-1',
     });
 
-    const apGranted = updateCharacterConstructVital(char.data, 'construct-item-1', 'ap', 1);
-    expect(apGranted?.nextState.ap).toBe(1);
-    expect(apGranted?.nextItems[0].constructState?.ap).toBe(1);
+    const acpGranted = updateCharacterConstructVital(char.data, 'construct-item-1', 'acp', 1);
+    expect(acpGranted?.nextState.acp).toBe(1);
+    expect(acpGranted?.nextItems[0].constructState?.acp).toBe(1);
 
     const damaged = updateCharacterConstructVital(
-      { ...char.data, items: apGranted!.nextItems },
+      { ...char.data, items: acpGranted!.nextItems },
       'construct-item-1',
       'vigor',
       -2
     );
-    expect(damaged?.nextState).toEqual({ vigor: 6, tvg: 0, ap: 1 });
+    expect(damaged?.nextState).toEqual({ vigor: 6, tvg: 0, ap: 1, acp: 1 });
   });
 });

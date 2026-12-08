@@ -10,7 +10,8 @@ import type {
   PartyVitalsSyncPayload,
 } from '../types';
 import { safeCharacterData } from '../utils/characterSync';
-import { getConstructState } from '../utils/constructs';
+import { isCombatantActiveInTurn } from '../utils/combatMath';
+import { buildConstructEntityId, getConstructState } from '../utils/constructs';
 import { ensureNpcTrackers } from '../utils/npcStorage';
 import type {
   CombatTokenOutline,
@@ -422,11 +423,16 @@ export function computeCombatOutlineMap(
   }
 
   for (const c of encounter.combatants) {
-    const entityId = c.kind === 'pc' ? c.sourceCharacterId : c.sourceNpcId;
+    const entityId =
+      c.kind === 'pc'
+        ? c.sourceCharacterId
+        : c.kind === 'construct' && c.ownerCharacterId && c.constructItemId
+          ? buildConstructEntityId(c.ownerCharacterId, c.constructItemId)
+          : c.sourceNpcId;
     if (!entityId) continue;
 
     const nextOutline: CombatTokenOutline =
-      encounter.activeCombatantId === c.id
+      isCombatantActiveInTurn(encounter, c)
         ? 'active'
         : !c.hasActed
           ? 'pending'

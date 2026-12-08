@@ -652,6 +652,8 @@ export default function InventoryModal({
     if (constructSpec) {
       const hasOwnedState = Boolean(fallbackItem && typeof fallbackItem === 'object' && 'id' in fallbackItem);
       const cState = hasOwnedState ? getConstructState(fallbackItem as InventoryItem, constructSpec) : null;
+      const rangeVal = constructSpec.range || 'C';
+      const acpMaxVal = Math.max(3, constructSpec.acpMax ?? 3);
       const stats = [
         { label: 'EVA', value: constructSpec.eva, color: 'text-cyan-300' },
         {
@@ -666,7 +668,13 @@ export default function InventoryModal({
           value: cState ? `${cState.ap}/${constructSpec.apMax}` : constructSpec.apMax,
           color: 'text-cyan-400',
         },
+        {
+          label: 'ACP',
+          value: cState ? `${cState.acp ?? 0}/${acpMaxVal}` : `0/${acpMaxVal}`,
+          color: 'text-gray-200',
+        },
         { label: 'DMG', value: constructSpec.dmg, color: 'text-red-400' },
+        { label: 'Range', value: rangeVal, color: 'text-green-400' },
         { label: 'MOV', value: `${constructSpec.mov} tiles`, color: 'text-emerald-300' },
       ];
       return (
@@ -680,7 +688,7 @@ export default function InventoryModal({
             {stats.map((stat, idx) => (
               <div
                 key={stat.label}
-                className={`flex-1 flex flex-col items-center justify-center min-w-[54px] ${idx !== stats.length - 1 ? 'border-r border-gray-700' : ''}`}
+                className={`flex-1 flex flex-col items-center justify-center min-w-[52px] ${idx !== stats.length - 1 ? 'border-r border-gray-700' : ''}`}
               >
                 <span className="text-[10px] text-gray-500 font-bold uppercase tracking-wider mb-1">{stat.label}</span>
                 <span className={`text-sm font-bold tabular-nums ${stat.color}`}>{stat.value}</span>
@@ -695,7 +703,7 @@ export default function InventoryModal({
                   <div className="flex items-baseline justify-between gap-2">
                     <span className="text-xs font-bold text-gray-100">{ab.name}</span>
                     <span className="text-[11px] font-semibold text-gray-400 shrink-0">
-                      {ab.type} · {ab.snCost} SN · {ab.dmg} DMG · {ab.acc} ACC
+                      {ab.type} · Range {ab.range || rangeVal} · {ab.snCost} SN · {ab.dmg} DMG · {ab.acc} ACC
                     </span>
                   </div>
                   <div className="text-xs text-gray-200 mt-1">
@@ -1169,6 +1177,34 @@ export default function InventoryModal({
                                       +
                                     </button>
                                   </div>
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="text-[10px] font-bold uppercase text-gray-300">ACP</span>
+                                    <button
+                                      type="button"
+                                      disabled={(constructState.acp ?? 0) <= 0}
+                                      onClick={() => {
+                                        const res = updateCharacterConstructVital(char.data, equippedItemObj.id, 'acp', -1, getEntryByName);
+                                        if (res) patch({ items: res.nextItems });
+                                      }}
+                                      className="w-6 h-6 rounded border border-gray-700 bg-black/40 hover:bg-gray-800 disabled:opacity-40 text-xs font-bold text-gray-200"
+                                    >
+                                      −
+                                    </button>
+                                    <span className="text-xs font-bold tabular-nums text-gray-200 min-w-[34px] text-center">
+                                      {constructState.acp ?? 0}/{Math.max(3, constructSpec.acpMax ?? 3)}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      disabled={(constructState.acp ?? 0) >= Math.max(3, constructSpec.acpMax ?? 3)}
+                                      onClick={() => {
+                                        const res = updateCharacterConstructVital(char.data, equippedItemObj.id, 'acp', 1, getEntryByName);
+                                        if (res) patch({ items: res.nextItems });
+                                      }}
+                                      className="w-6 h-6 rounded border border-gray-700 bg-black/40 hover:bg-gray-800 disabled:opacity-40 text-xs font-bold text-gray-200"
+                                    >
+                                      +
+                                    </button>
+                                  </div>
                                 </div>
                               )}
                               <div className="flex flex-col sm:flex-row gap-2 mt-3">
@@ -1500,7 +1536,7 @@ export default function InventoryModal({
                           )}
                           {item.data.isConstruct && (
                             <span className="text-[9px] text-cyan-300 bg-cyan-950/50 px-1.5 py-0.5 rounded border border-cyan-800/70 uppercase font-bold shrink-0">
-                              EVA {item.data.eva} · VG {item.data.vigorMax} · AP {item.data.apMax}
+                              EVA {item.data.eva} · VG {item.data.vigorMax} · AP {item.data.apMax} · {item.data.range || 'C'}
                             </span>
                           )}
                           {String(item.data.category || '').toLowerCase() === 'armour' && item.data.ap !== undefined && (

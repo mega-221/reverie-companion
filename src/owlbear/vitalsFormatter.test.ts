@@ -197,7 +197,7 @@ describe('vitalsFormatter', () => {
     expect(sigLight).not.toBe(sigActive);
   });
 
-  it('computes active (green), pending (cyan), and none outlines from active combat state', () => {
+  it('computes active (green), pending (cyan), and none outlines from active combat state including owner-activated constructs', () => {
     const encounter = {
       id: 'combat-1',
       active: true,
@@ -206,6 +206,13 @@ describe('vitalsFormatter', () => {
       activeCombatantId: 'comb-pc-1',
       combatants: [
         { id: 'comb-pc-1', kind: 'pc', sourceCharacterId: 'char-1', hasActed: false },
+        {
+          id: 'comb-con-1',
+          kind: 'construct',
+          ownerCharacterId: 'char-1',
+          constructItemId: 'df-1',
+          hasActed: false,
+        },
         { id: 'comb-pc-2', kind: 'pc', sourceCharacterId: 'char-2', hasActed: true },
         { id: 'comb-npc-1', kind: 'npc', sourceNpcId: 'npc-1', hasActed: false },
       ],
@@ -215,6 +222,7 @@ describe('vitalsFormatter', () => {
 
     const map = computeCombatOutlineMap(encounter);
     expect(map.get('char-1')).toBe('active');
+    expect(map.get(buildConstructEntityId('char-1', 'df-1'))).toBe('active');
     expect(map.get('char-2')).toBe('none');
     expect(map.get('npc-1')).toBe('pending');
 
@@ -222,7 +230,7 @@ describe('vitalsFormatter', () => {
     expect(inactive.size).toBe(0);
   });
 
-  it('extracts equipped construct vitals (VG + default 0 AP) and omits SN/DP bars', () => {
+  it('extracts equipped construct vitals (VG + default 1 AP) and omits SN/DP bars', () => {
     const data = defaultCharacterData();
     const dfItem = buildConstructInventoryItem(DRAGONFLY_CONSTRUCT_SPEC, { id: 'df-item-1' });
     data.items = [dfItem];
@@ -242,13 +250,13 @@ describe('vitalsFormatter', () => {
     expect(snapshot.entityKind).toBe('construct');
     expect(snapshot.vigor).toBe(8);
     expect(snapshot.vigorMax).toBe(8);
-    expect(snapshot.ap).toBe(0);
+    expect(snapshot.ap).toBe(1);
     expect(snapshot.apMax).toBe(1);
     expect(snapshot.strainMax).toBe(0);
     expect(snapshot.dpMax).toBe(0);
 
     expect(formatCanvasVitalsForToken(snapshot).map((b) => b.shortLabel)).toEqual(['VG']);
     expect(formatAllVitalsForToken(snapshot, true).map((b) => b.shortLabel)).toEqual(['VG', 'AP']);
-    expect(formatApCornerCounter(snapshot).labelText).toBe('AP 0');
+    expect(formatApCornerCounter(snapshot).labelText).toBe('AP 1');
   });
 });

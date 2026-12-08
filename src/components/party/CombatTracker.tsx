@@ -48,15 +48,19 @@ import {
   type AttackResolution,
   COMBAT_STATUS_CATALOG,
   buildCombatantFromCharacter,
+  buildCombatantFromConstruct,
   buildCombatantFromNpc,
   calculateCombatAttackModifiers,
+  doesConstructHaveOwnerInEncounter,
   getBasicCombatAbilities,
   getEffectiveEva,
+  isCombatantActiveInTurn,
   isOffTurnCombatAbility,
   parseAbilityAcpCost,
   parseWeaponDamage,
   resolveCombatAttack,
 } from '../../utils/combatMath';
+import { getConstructState, getEquippedConstructs } from '../../utils/constructs';
 import {
   createInitialCombatEncounter,
   getCombatStorageKey,
@@ -200,6 +204,20 @@ export default function CombatTracker({
     () => new Set(sharedChars.map((s) => s.character_id))
   );
   const [pcSideOverrides, setPcSideOverrides] = useState<Record<string, CombatantSide>>({});
+  const equippedConstructOptions = useMemo(
+    () =>
+      sharedChars.flatMap((s) =>
+        getEquippedConstructs(s.character, getEntryByName).map((construct) => ({
+          ownerEntry: s,
+          construct,
+        }))
+      ),
+    [sharedChars, getEntryByName]
+  );
+  const [selectedConstructEntityIds, setSelectedConstructEntityIds] = useState<Set<string>>(
+    () => new Set(equippedConstructOptions.map((opt) => opt.construct.entityId))
+  );
+  const [constructSideOverrides, setConstructSideOverrides] = useState<Record<string, CombatantSide>>({});
   const [selectedPartyNpcIds, setSelectedPartyNpcIds] = useState<Set<string>>(() => new Set());
   const [partyNpcSideOverrides, setPartyNpcSideOverrides] = useState<Record<string, CombatantSide>>({});
   const [stagedNpcs, setStagedNpcs] = useState<{ npc: CustomNpc; side: CombatantSide; count: number }[]>([]);
@@ -221,7 +239,7 @@ export default function CombatTracker({
   const [expandedAbilityIds, setExpandedAbilityIds] = useState<Set<string>>(new Set());
   const [tvgAdjustmentByCombatant, setTvgAdjustmentByCombatant] = useState<Record<string, boolean>>({});
   const [abilityTabByCombatant, setAbilityTabByCombatant] = useState<
-    Record<string, 'class' | 'discipline' | 'equipment' | 'basic'>
+    Record<string, 'class' | 'discipline' | 'equipment' | 'construct' | 'basic'>
   >({});
   const [activityPanelTab, setActivityPanelTab] = useState<'combat' | 'chat' | 'party-log'>('combat');
   const [mobileCombatSide, setMobileCombatSide] = useState<CombatantSide>('ally');
@@ -403,12 +421,71 @@ export default function CombatTracker({
     });
   }, [incomingNpcVitals, partyId]);
 
-  // Keep default checked PCs updated when sharedChars first loads
+  // Keep default checked PCs & constructs updated when sharedChars first loads
   useEffect(() => {
     if (!encounter.active && sharedChars.length > 0 && selectedPcIds.size === 0) {
       setSelectedPcIds(new Set(sharedChars.map((s) => s.character_id)));
     }
   }, [sharedChars, encounter.active, selectedPcIds.size]);
+
+  useEffect(() => {
+    if (!encounter.active && equippedConstructOptions.length > 0 && selectedConstructEntityIds.size === 0) {
+      setSelectedConstructEntityIds(new Set(equippedConstructOptions.map((opt) => opt.construct.entityId)));
+    }
+  }, [equippedConstructOptions, encounter.active, selectedConstructEntityIds.size]);
+
+  // Sync external equipped construct updates from owner CharacterSheet into active combat
+  useEffect(() => {
+    if (!encounter.active) return;
+    setEncounter((prev) => {
+      if (!prev.active) return prev;
+      let changed = false;
+      const nextCombatants = prev.combatants.map((c) => {
+        if (c.kind !== 'construct' || !c.ownerCharacterId || !c.constructItemId) return c;
+        const owner = sharedChars.find((s) => s.character_id === c.ownerCharacterId)?.character;
+        if (!owner) return c;
+        const ownerData = safeCharacterData(owner.data);
+        const item =
+          ownerData.items?.find((i) => i.id === c.constructItemId) ||
+          ownerData.possessions?.find((i) => i.id === c.constructItemId);
+        if (!item) return c;
+        const spec = equippedConstructOptions.find((opt) => opt.construct.item.id === c.constructItemId)?.construct.spec;
+        if (!spec) return c;
+        const state = getConstructState(item, spec);
+        const nextVMax = Math.max(1, spec.vigorMax);
+        const nextVigor = Math.max(-nextVMax, Math.min(nextVMax, state.vigor));
+        const nextTmv = Math.max(0, state.tvg);
+        const nextAp = Math.max(0, state.ap);
+        const nextAcp = Math.max(0, Math.min(c.acpMax, state.acp ?? 0));
+        if (
+          c.vigor === nextVigor &&
+          c.tmv === nextTmv &&
+          c.ap === nextAp &&
+          c.acpRemaining === nextAcp
+        ) {
+          return c;
+        }
+        changed = true;
+        return {
+          ...c,
+          vigor: nextVigor,
+          tmv: nextTmv,
+          vigorMax: nextVMax,
+          ap: nextAp,
+          apMax: Math.max(0, spec.apMax),
+          acpRemaining: nextAcp,
+        };
+      });
+      if (!changed) return prev;
+      const next = { ...prev, combatants: nextCombatants };
+      try {
+        window.localStorage.setItem(getCombatStorageKey(partyId), JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, [sharedChars, equippedConstructOptions, encounter.active, partyId]);
 
   const commitEncounter = (updater: (prev: CombatEncounterState) => CombatEncounterState, broadcastSync = true) => {
     setEncounter((prev) => {
@@ -433,8 +510,49 @@ export default function CombatTracker({
     });
   };
 
-  // Persist PC or Party NPC vital/AP changes to Supabase + broadcast vitals
-  const syncPcStatsToDb = async (c: Combatant, updates: { vigor?: number; tmv?: number; strain?: number; dp?: number; ap?: number }) => {
+  // Persist PC, Construct, or Party NPC vital/AP changes to Supabase + broadcast vitals
+  const syncPcStatsToDb = async (
+    c: Combatant,
+    updates: { vigor?: number; tmv?: number; strain?: number; dp?: number; ap?: number; acp?: number }
+  ) => {
+    if (c.kind === 'construct' && c.ownerCharacterId && c.constructItemId) {
+      const entry = sharedChars.find((s) => s.character_id === c.ownerCharacterId);
+      if (!entry?.character) return;
+      const baseData = safeCharacterData(entry.character.data);
+      const nextState = {
+        vigor: updates.vigor ?? c.vigor,
+        tvg: Math.max(0, updates.tmv ?? c.tmv),
+        ap: Math.max(0, updates.ap ?? c.ap),
+        acp: Math.max(0, Math.min(c.acpMax, updates.acp ?? c.acpRemaining)),
+      };
+      const updateList = (list: typeof baseData.items) =>
+        (list || []).map((item) =>
+          item.id === c.constructItemId
+            ? {
+                ...item,
+                constructState: nextState,
+              }
+            : item
+        );
+      const nextData = {
+        ...baseData,
+        items: updateList(baseData.items),
+        possessions: baseData.possessions ? updateList(baseData.possessions) : baseData.possessions,
+      };
+
+      const { error, updatedAt } = await saveAndMirrorCharacter({
+        characterId: entry.character.id,
+        name: entry.character.name,
+        data: nextData,
+      });
+
+      if (!error) {
+        const updatedChar = { ...entry.character, data: nextData, updated_at: updatedAt };
+        onSyncCharacterUpdate(updatedChar);
+      }
+      return;
+    }
+
     if (c.kind === 'npc' && c.sourceNpcId && isLeader) {
       const partyNpc = partyNpcs.find((n) => n.id === c.sourceNpcId);
       if (!partyNpc) return;
@@ -577,6 +695,10 @@ export default function CombatTracker({
     }
   };
 
+  const selectedConstructCount = equippedConstructOptions.filter((opt) =>
+    selectedConstructEntityIds.has(opt.construct.entityId)
+  ).length;
+
   const selectedPartyNpcCount = isLeader
     ? partyNpcs.filter((n) => selectedPartyNpcIds.has(n.id)).length
     : 0;
@@ -585,6 +707,19 @@ export default function CombatTracker({
     const pcCombatants: Combatant[] = sharedChars
       .filter((s) => selectedPcIds.has(s.character_id))
       .map((s) => buildCombatantFromCharacter(s.character, pcSideOverrides[s.character_id] || 'ally', getEntryByName, getAbilities));
+
+    const constructCombatants: Combatant[] = equippedConstructOptions
+      .filter((opt) => selectedConstructEntityIds.has(opt.construct.entityId))
+      .map((opt) =>
+        buildCombatantFromConstruct(
+          opt.ownerEntry.character,
+          opt.construct,
+          constructSideOverrides[opt.construct.entityId] ||
+            pcSideOverrides[opt.ownerEntry.character_id] ||
+            'ally',
+          getAbilities
+        )
+      );
 
     const partyNpcCombatants: Combatant[] = isLeader
       ? partyNpcs
@@ -609,7 +744,7 @@ export default function CombatTracker({
       }
     }
 
-    const all = [...pcCombatants, ...partyNpcCombatants, ...npcCombatants];
+    const all = [...pcCombatants, ...constructCombatants, ...partyNpcCombatants, ...npcCombatants];
     if (all.length === 0) return;
 
     setExpandedIds(new Set());
@@ -633,16 +768,30 @@ export default function CombatTracker({
     }));
   };
 
-  // The acting side/character is chosen explicitly by the user.
+  // The acting side/character is chosen explicitly by the user; constructs activate during their owner's turn.
   const handleNextTurn = () => {
     commitEncounter((prev) => {
       if (!prev.active || prev.combatants.length === 0) return prev;
-      const updatedCombatants = prev.activeCombatantId
-        ? prev.combatants.map((c) =>
-            c.id === prev.activeCombatantId ? { ...c, hasActed: true } : c
-          )
+      const activeActor = prev.activeCombatantId
+        ? prev.combatants.find((c) => c.id === prev.activeCombatantId) || null
+        : null;
+      const updatedCombatants = activeActor
+        ? prev.combatants.map((c) => {
+            if (c.id === activeActor.id) return { ...c, hasActed: true };
+            if (
+              activeActor.kind === 'pc' &&
+              activeActor.sourceCharacterId &&
+              c.kind === 'construct' &&
+              c.ownerCharacterId === activeActor.sourceCharacterId
+            ) {
+              return { ...c, hasActed: true };
+            }
+            return c;
+          })
         : prev.combatants;
-      const unacted = updatedCombatants.filter((c) => !c.hasActed);
+      const unacted = updatedCombatants.filter(
+        (c) => !c.hasActed && !doesConstructHaveOwnerInEncounter(updatedCombatants, c)
+      );
       if (unacted.length > 0) {
         return {
           ...prev,
@@ -664,6 +813,15 @@ export default function CombatTracker({
       // Everyone has acted -> Advance Round & refresh economy
       const nextRound = prev.round + 1;
       const refreshedCombatants = updatedCombatants.map((c) => {
+        if (c.kind === 'construct') {
+          return {
+            ...c,
+            hasActed: false,
+            moveActionsRemaining: 0,
+            acpRemaining: 0,
+            reactionsRemaining: 0,
+          };
+        }
         const isProne = c.statuses.some((s) => s.key === 'prone');
         return {
           ...c,
@@ -697,16 +855,18 @@ export default function CombatTracker({
   const handleEndCombat = async () => {
     const ok = await askConfirm({
       title: 'End Combat Encounter',
-      message: 'End the current combat encounter? Depleted Armour Points (AP) on participating PCs will be restored to max.',
+      message: 'End the current combat encounter? Depleted Armour Points (AP) on participating PCs and constructs will be restored to max.',
       confirmLabel: 'End Combat',
       tone: 'neutral' as const,
     });
     if (!ok) return;
 
-    // Restore depleted AP for PCs per Reverie core rule
+    // Restore depleted AP for PCs and constructs per Reverie core rule
     for (const c of encounter.combatants) {
       if (c.kind === 'pc' && c.ap < c.apMax) {
         await syncPcStatsToDb(c, { ap: c.apMax });
+      } else if (c.kind === 'construct' && (c.ap < c.apMax || c.acpRemaining !== 0)) {
+        await syncPcStatsToDb(c, { ap: c.apMax, acp: 0 });
       }
     }
 
@@ -777,7 +937,11 @@ export default function CombatTracker({
         : {}),
     }));
 
-    if (combatant.kind === 'pc' || (combatant.kind === 'npc' && combatant.sourceNpcId && isLeader)) {
+    if (
+      combatant.kind === 'pc' ||
+      combatant.kind === 'construct' ||
+      (combatant.kind === 'npc' && combatant.sourceNpcId && isLeader)
+    ) {
       void syncPcStatsToDb(combatant, updates);
     }
   };
@@ -822,6 +986,12 @@ export default function CombatTracker({
     resource: 'acp' | 'reaction' | 'move',
     delta: -1 | 1
   ) => {
+    const targetCombatant = encounter.combatants.find((c) => c.id === combatantId);
+    const nextConstructAcp =
+      targetCombatant && resource === 'acp'
+        ? Math.max(0, Math.min(targetCombatant.acpMax, targetCombatant.acpRemaining + delta))
+        : null;
+
     commitEncounter((prev) => ({
       ...prev,
       combatants: prev.combatants.map((c) => {
@@ -844,13 +1014,21 @@ export default function CombatTracker({
         };
       }),
     }));
+
+    if (
+      targetCombatant?.kind === 'construct' &&
+      resource === 'acp' &&
+      nextConstructAcp !== null
+    ) {
+      void syncPcStatsToDb(targetCombatant, { acp: nextConstructAcp });
+    }
   };
 
   const canUseCombatAbility = (combatant: Combatant, ability: CombatAbility): boolean => {
     if (ability.locked) return false;
     const hasFractured = combatant.statuses.some((s) => s.key === 'fractured');
     const cost = parseAbilityAcpCost(ability.speed, hasFractured);
-    const isActiveActor = encounter.activeCombatantId === combatant.id;
+    const isActiveActor = isCombatantActiveInTurn(encounter, combatant);
     if (!isActiveActor && !isOffTurnCombatAbility(ability.speed)) return false;
     return cost.isReaction
       ? combatant.reactionsRemaining > 0
@@ -919,7 +1097,9 @@ export default function CombatTracker({
       ],
     }));
 
-    if (
+    if (combatant.kind === 'construct' && nextAcp !== combatant.acpRemaining) {
+      void syncPcStatsToDb(combatant, { acp: nextAcp });
+    } else if (
       strainOutcome &&
       (combatant.kind === 'pc' || (combatant.kind === 'npc' && combatant.sourceNpcId && isLeader))
     ) {
@@ -937,7 +1117,11 @@ export default function CombatTracker({
       attacker.abilities.find((a) => a.type === 'attack') ||
       getBasicCombatAbilities(getAbilities).find((a) => a.type === 'attack') ||
       null;
-    if (resolvedAbility ? !canUseCombatAbility(attacker, resolvedAbility) : encounter.activeCombatantId !== attacker.id) {
+    if (
+      resolvedAbility
+        ? !canUseCombatAbility(attacker, resolvedAbility)
+        : !isCombatantActiveInTurn(encounter, attacker)
+    ) {
       return;
     }
     const weapons = attacker.equipmentList.filter(
@@ -946,9 +1130,10 @@ export default function CombatTracker({
     const defaultWeapon = weapons.find((w) => w.slot === 'mainHand') || weapons[0];
     const oppositeTargets = encounter.combatants.filter((c) => c.side !== attacker.side && c.vigor > -c.vigorMax);
     const defaultTarget = oppositeTargets[0]?.id ? [oppositeTargets[0].id] : [];
-    const isRanged = /ranged|bow|crossbow|firearm|sling|thrown|close|medium|long/i.test(
-      `${resolvedAbility?.range || ''} ${defaultWeapon?.range || ''}`
-    );
+    const rangeCombined = `${resolvedAbility?.range || ''} ${defaultWeapon?.range || ''}`;
+    const isRanged =
+      /ranged|bow|crossbow|firearm|sling|thrown|close|medium|long/i.test(rangeCombined) ||
+      /\b[CML]\b/i.test(rangeCombined.trim());
 
     setAttackModal({
       attackerId: attacker.id,
@@ -1000,9 +1185,11 @@ export default function CombatTracker({
     if (!attackModal) return;
     const attacker = encounter.combatants.find((c) => c.id === attackModal.attackerId);
     if (!attacker) return;
-    if (attackModal.ability
-      ? !canUseCombatAbility(attacker, attackModal.ability)
-      : encounter.activeCombatantId !== attacker.id) {
+    if (
+      attackModal.ability
+        ? !canUseCombatAbility(attacker, attackModal.ability)
+        : !isCombatantActiveInTurn(encounter, attacker)
+    ) {
       return;
     }
     const targets = encounter.combatants.filter((c) => attackModal.targetIds.includes(c.id));
@@ -1068,7 +1255,7 @@ export default function CombatTracker({
     if (
       attackModal.ability
         ? !canUseCombatAbility(attacker, attackModal.ability)
-        : encounter.activeCombatantId !== attacker.id
+        : !isCombatantActiveInTurn(encounter, attacker)
     ) return;
 
     const hasFractured = attacker.statuses.some((s) => s.key === 'fractured');
@@ -1098,7 +1285,10 @@ export default function CombatTracker({
         : null;
 
     const outcomeByTargetId = new Map(res.outcomes.map((o) => [o.targetId, o]));
-    const updatedEntities: { combatant: Combatant; updates: { vigor?: number; tmv?: number; strain?: number; ap?: number } }[] = [];
+    const updatedEntities: {
+      combatant: Combatant;
+      updates: { vigor?: number; tmv?: number; strain?: number; ap?: number; acp?: number };
+    }[] = [];
 
     commitEncounter((prev) => {
       const nextCombatants = prev.combatants.map((c) => {
@@ -1117,7 +1307,12 @@ export default function CombatTracker({
                 }
               : {}),
           };
-          if (
+          if (c.kind === 'construct' && nextAcp !== c.acpRemaining) {
+            updatedEntities.push({
+              combatant: updatedAttacker,
+              updates: { acp: nextAcp },
+            });
+          } else if (
             attackerStrainOutcome &&
             (c.kind === 'pc' || (c.kind === 'npc' && c.sourceNpcId && isLeader))
           ) {
@@ -1142,7 +1337,11 @@ export default function CombatTracker({
         // Taking hit clears Unaware
         const nextStatuses = c.statuses.filter((s) => s.key !== 'unaware');
 
-        if (c.kind === 'pc' || (c.kind === 'npc' && c.sourceNpcId && isLeader)) {
+        if (
+          c.kind === 'pc' ||
+          c.kind === 'construct' ||
+          (c.kind === 'npc' && c.sourceNpcId && isLeader)
+        ) {
           updatedEntities.push({
             combatant: c,
             updates: { vigor: nextVigor, tmv: nextTmv, ap: nextAp },
@@ -1200,11 +1399,27 @@ export default function CombatTracker({
 
   // Helper to render compact expandable Combatant card
   const renderCombatantCard = (c: Combatant) => {
-    const isCurrentTurn = encounter.activeCombatantId === c.id;
+    const ownerCombatant =
+      c.kind === 'construct' && c.ownerCharacterId
+        ? encounter.combatants.find(
+            (other) => other.kind === 'pc' && other.sourceCharacterId === c.ownerCharacterId
+          ) || null
+        : null;
+    const isCurrentTurn = isCombatantActiveInTurn(encounter, c);
     const isExpanded = expandedIds.has(c.id);
     const effectiveEva = getEffectiveEva(c);
     const hasCreatureAbilities = c.kind === 'npc' && c.abilities.some((a) => a.sourceKind === 'npc');
-    const defaultAbTab = c.kind === 'npc' ? (hasCreatureAbilities ? 'class' : 'basic') : 'class';
+    const hasConstructAbilities = c.kind === 'construct' && c.abilities.some((a) => a.sourceKind === 'construct');
+    const defaultAbTab =
+      c.kind === 'construct'
+        ? hasConstructAbilities
+          ? 'construct'
+          : 'basic'
+        : c.kind === 'npc'
+          ? hasCreatureAbilities
+            ? 'class'
+            : 'basic'
+          : 'class';
     const activeAbTab = abilityTabByCombatant[c.id] || defaultAbTab;
     const quickAttackAbility = c.abilities.find((a) => a.type === 'attack') || null;
     const canQuickAttack = quickAttackAbility
@@ -1289,6 +1504,11 @@ export default function CombatTracker({
                   <span className="font-spectral font-bold text-base truncate" style={{ color: 'var(--rev-text-bright)' }}>
                     {c.name}
                   </span>
+                  {c.kind === 'construct' && (
+                    <span className="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider border border-teal-700/70 bg-teal-950/60 text-teal-300">
+                      Construct
+                    </span>
+                  )}
                   {c.hasActed && !isCurrentTurn && (
                     <span className="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider bg-black/40 border border-gray-700 text-gray-400">
                       Acted
@@ -1302,34 +1522,65 @@ export default function CombatTracker({
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0" onClick={(e) => e.stopPropagation()}>
-              {!c.hasActed && (
-                <button
-                  type="button"
-                  aria-pressed={isCurrentTurn}
-                  disabled={isCurrentTurn}
-                  onClick={() =>
-                    commitEncounter((prev) => ({
-                      ...prev,
-                      activeSide: c.side,
-                      activeCombatantId: c.id,
-                    }))
-                  }
-                  className={`h-6 inline-flex items-center justify-center px-2 rounded text-[10px] font-bold uppercase tracking-wider ${
-                    isCurrentTurn
-                      ? 'border border-emerald-500 bg-emerald-950/80 text-emerald-200'
-                      : 'rev-btn-secondary'
-                  }`}
-                  title={isCurrentTurn ? 'Current active actor' : 'Activate this combatant'}
-                >
-                  {isCurrentTurn ? 'Active' : 'Activate'}
-                </button>
+              {ownerCombatant ? (
+                isCurrentTurn ? (
+                  <span className="h-6 inline-flex items-center justify-center px-2 rounded text-[10px] font-bold uppercase tracking-wider border border-emerald-500 bg-emerald-950/80 text-emerald-200">
+                    Active
+                  </span>
+                ) : (
+                  !ownerCombatant.hasActed && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        commitEncounter((prev) => ({
+                          ...prev,
+                          activeSide: ownerCombatant.side,
+                          activeCombatantId: ownerCombatant.id,
+                        }))
+                      }
+                      className="h-6 inline-flex items-center justify-center px-2 rounded text-[10px] font-bold uppercase tracking-wider rev-btn-secondary"
+                      title={`Activate ${ownerCombatant.name}'s turn (constructs act with their owner)`}
+                    >
+                      Owner Turn
+                    </button>
+                  )
+                )
+              ) : (
+                !c.hasActed && (
+                  <button
+                    type="button"
+                    aria-pressed={isCurrentTurn}
+                    disabled={isCurrentTurn}
+                    onClick={() =>
+                      commitEncounter((prev) => ({
+                        ...prev,
+                        activeSide: c.side,
+                        activeCombatantId: c.id,
+                      }))
+                    }
+                    className={`h-6 inline-flex items-center justify-center px-2 rounded text-[10px] font-bold uppercase tracking-wider ${
+                      isCurrentTurn
+                        ? 'border border-emerald-500 bg-emerald-950/80 text-emerald-200'
+                        : 'rev-btn-secondary'
+                    }`}
+                    title={isCurrentTurn ? 'Current active actor' : 'Activate this combatant'}
+                  >
+                    {isCurrentTurn ? 'Active' : 'Activate'}
+                  </button>
+                )
               )}
               <button
                 type="button"
                 onClick={() => openAttackResolver(c, quickAttackAbility)}
                 disabled={!canQuickAttack}
                 className="h-6 inline-flex items-center justify-center px-2 rounded text-[10px] font-bold uppercase tracking-wider rev-btn-primary disabled:opacity-40"
-                title={!canQuickAttack ? 'Select this combatant as the active actor to attack' : 'Make an attack roll'}
+                title={
+                  !canQuickAttack
+                    ? ownerCombatant
+                      ? `Activate ${ownerCombatant.name}'s turn and ensure the construct has ACP`
+                      : 'Select this combatant as the active actor to attack'
+                    : 'Make an attack roll'
+                }
               >
                 Attack
               </button>
@@ -1347,28 +1598,48 @@ export default function CombatTracker({
 
           <div className="flex h-5 items-center justify-end">
             <span className="inline-flex items-center gap-1" aria-label="Action resources">
-              {renderActionBoxes('reaction', '<', c.reactionMax, c.reactionsRemaining, 'Reaction')}
-              <span aria-hidden="true" className="text-gray-500 text-xs">|</span>
+              {c.reactionMax > 0 && (
+                <>
+                  {renderActionBoxes('reaction', '<', c.reactionMax, c.reactionsRemaining, 'Reaction')}
+                  <span aria-hidden="true" className="text-gray-500 text-xs">|</span>
+                </>
+              )}
               {renderActionBoxes('acp', '>', c.acpMax, c.acpRemaining, 'Action point')}
-              <span aria-hidden="true" className="text-gray-500 text-xs">|</span>
-              {renderActionBoxes('move', 'Move', c.moveActionsMax, c.moveActionsRemaining, 'Move action')}
+              {c.moveActionsMax > 0 && (
+                <>
+                  <span aria-hidden="true" className="text-gray-500 text-xs">|</span>
+                  {renderActionBoxes('move', 'Move', c.moveActionsMax, c.moveActionsRemaining, 'Move action')}
+                </>
+              )}
             </span>
           </div>
 
           {/* Combat Vitals & Turn Economy */}
           <div className="space-y-2.5 text-[11px] tabular-nums">
-            <div className={`grid gap-3 ${c.dpMax > 0 ? 'grid-cols-3' : 'grid-cols-2'}`}>
+            <div
+              className={`grid gap-3 ${
+                (c.strainMax > 0 ? 1 : 0) + (c.dpMax > 0 ? 1 : 0) === 2
+                  ? 'grid-cols-3'
+                  : (c.strainMax > 0 ? 1 : 0) + (c.dpMax > 0 ? 1 : 0) === 1
+                    ? 'grid-cols-2'
+                    : 'grid-cols-1'
+              }`}
+            >
               <div className="flex flex-col gap-1 min-w-0">
                 <CompactVitalMeter kind="vigor" label="VG" current={c.vigor} max={c.vigorMax} temporaryVigor={c.tmv} />
               </div>
-              <CompactVitalMeter kind="strain" label="SN" current={c.strain} max={c.strainMax} />
+              {c.strainMax > 0 && (
+                <CompactVitalMeter kind="strain" label="SN" current={c.strain} max={c.strainMax} />
+              )}
               {c.dpMax > 0 && <CompactVitalMeter kind="dp" label="DP" current={c.dp} max={c.dpMax} />}
             </div>
 
             <div className="grid grid-cols-4 gap-2">
-              {renderCombatStat('AP', c.ap)}
+              {renderCombatStat('AP', `${c.ap}/${c.apMax}`)}
               {renderCombatStat('EVA', effectiveEva)}
-              {renderCombatStat('ACC', formatSignedModifier(c.acc))}
+              {c.kind === 'construct'
+                ? renderCombatStat('Range', c.range || 'C')
+                : renderCombatStat('ACC', formatSignedModifier(c.acc))}
               {renderCombatStat('MOV', c.mov)}
             </div>
           </div>
@@ -1405,7 +1676,11 @@ export default function CombatTracker({
         {isExpanded && (
           <div className="border-t rev-divider rev-inset p-3.5 space-y-3 text-xs">
             {/* 1. Quick Vitals & Status Steppers */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            <div
+              className={`grid gap-2 ${
+                c.kind === 'construct' ? 'grid-cols-2' : 'grid-cols-2 sm:grid-cols-4'
+              }`}
+            >
               {(
                 [
                   { field: 'vigor', label: 'VG' },
@@ -1413,7 +1688,13 @@ export default function CombatTracker({
                   { field: 'ap', label: 'AP' },
                   { field: 'dp', label: 'DP' },
                 ] as const
-              ).map((item) => (
+              )
+                .filter(
+                  (item) =>
+                    (item.field !== 'strain' || c.strainMax > 0) &&
+                    (item.field !== 'dp' || c.dpMax > 0)
+                )
+                .map((item) => (
                 <div key={item.field} className="bg-black/30 border border-gray-700/60 rounded p-1.5 flex flex-col gap-1.5">
                   <div className="h-4 flex items-center">
                     {item.field === 'vigor' && (
@@ -1584,8 +1865,12 @@ export default function CombatTracker({
                   Active Abilities ({filteredAbilities.length})
                 </span>
                 <div className="flex items-center gap-1">
-                  {(['class', 'discipline', 'equipment', 'basic'] as const)
+                  {(['class', 'discipline', 'equipment', 'construct', 'basic'] as const)
                     .filter((tab) => {
+                      if (c.kind === 'construct') {
+                        return tab === 'construct' || tab === 'basic';
+                      }
+                      if (tab === 'construct') return false;
                       if (c.kind !== 'npc') return true;
                       if (tab === 'basic') return true;
                       if (tab === 'class') return c.abilities.some((a) => a.sourceKind === 'npc' || a.sourceKind === 'class');
@@ -1608,6 +1893,8 @@ export default function CombatTracker({
                           ? 'Discipline'
                           : tab === 'equipment'
                           ? 'Equipment'
+                          : tab === 'construct'
+                          ? 'Construct'
                           : 'Basic'}
                       </button>
                     ))}
@@ -1688,7 +1975,7 @@ export default function CombatTracker({
                               className="h-8 min-w-20 px-2 rounded text-[10px] font-bold uppercase tracking-wider rev-btn-primary disabled:opacity-40"
                               title={ab.type === 'passive'
                                 ? 'Passive abilities cannot be performed'
-                                : !canUse && encounter.activeCombatantId !== c.id && !isOffTurnCombatAbility(ab.speed)
+                                : !canUse && !isCombatantActiveInTurn(encounter, c) && !isOffTurnCombatAbility(ab.speed)
                                 ? "Only instant and reaction abilities can be used outside this actor's turn"
                                 : undefined}
                             >
@@ -1772,53 +2059,117 @@ export default function CombatTracker({
                     const data = safeCharacterData(c.data);
                     const checked = selectedPcIds.has(c.id);
                     const side = pcSideOverrides[c.id] || 'ally';
+                    const ownerConstructs = equippedConstructOptions.filter(
+                      (opt) => opt.ownerEntry.character_id === c.id
+                    );
                     return (
-                      <div
-                        key={c.id}
-                        onClick={() =>
-                          setSelectedPcIds((prev) => {
-                            const next = new Set(prev);
-                            if (next.has(c.id)) next.delete(c.id);
-                            else next.add(c.id);
-                            return next;
-                          })
-                        }
-                        className="rev-card p-3 flex items-center justify-between gap-2 cursor-pointer"
-                        style={{
-                          borderColor: checked ? 'var(--rev-accent-border)' : undefined,
-                          backgroundColor: checked ? 'var(--rev-accent-soft)' : undefined,
-                        }}
-                      >
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => {}}
-                            style={{ accentColor: 'var(--rev-accent)' }}
-                          />
-                          <div className="min-w-0">
-                            <div className="font-bold text-sm truncate" style={{ color: 'var(--rev-text-bright)' }}>
-                              {c.name}
-                            </div>
-                            <div className="text-[11px] truncate tabular-nums" style={{ color: 'var(--rev-text-muted)' }}>
-                              VG {data.trackers.vigor}/{vigorMax(data)} · AP {data.trackers.ap}/{apMax(data, getEntryByName)} · REF {data.attributes.ref}
+                      <div key={c.id} className="space-y-1.5">
+                        <div
+                          onClick={() =>
+                            setSelectedPcIds((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(c.id)) next.delete(c.id);
+                              else next.add(c.id);
+                              return next;
+                            })
+                          }
+                          className="rev-card p-3 flex items-center justify-between gap-2 cursor-pointer"
+                          style={{
+                            borderColor: checked ? 'var(--rev-accent-border)' : undefined,
+                            backgroundColor: checked ? 'var(--rev-accent-soft)' : undefined,
+                          }}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => {}}
+                              style={{ accentColor: 'var(--rev-accent)' }}
+                            />
+                            <div className="min-w-0">
+                              <div className="font-bold text-sm truncate" style={{ color: 'var(--rev-text-bright)' }}>
+                                {c.name}
+                              </div>
+                              <div className="text-[11px] truncate tabular-nums" style={{ color: 'var(--rev-text-muted)' }}>
+                                VG {data.trackers.vigor}/{vigorMax(data)} · AP {data.trackers.ap}/{apMax(data, getEntryByName)} · REF {data.attributes.ref}
+                              </div>
                             </div>
                           </div>
+                          <select
+                            value={side}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={(e) =>
+                              setPcSideOverrides((prev) => ({
+                                ...prev,
+                                [c.id]: e.target.value as CombatantSide,
+                              }))
+                            }
+                            className="rev-input px-2 py-1 text-[11px] font-bold"
+                          >
+                            <option value="ally">Ally</option>
+                            <option value="enemy">Enemy</option>
+                          </select>
                         </div>
-                        <select
-                          value={side}
-                          onClick={(e) => e.stopPropagation()}
-                          onChange={(e) =>
-                            setPcSideOverrides((prev) => ({
-                              ...prev,
-                              [c.id]: e.target.value as CombatantSide,
-                            }))
-                          }
-                          className="rev-input px-2 py-1 text-[11px] font-bold"
-                        >
-                          <option value="ally">Ally</option>
-                          <option value="enemy">Enemy</option>
-                        </select>
+
+                        {ownerConstructs.map(({ construct }) => {
+                          const cChecked = selectedConstructEntityIds.has(construct.entityId);
+                          const cSide = constructSideOverrides[construct.entityId] || side;
+                          const cName = construct.item.customName || construct.item.name;
+                          return (
+                            <div
+                              key={construct.entityId}
+                              onClick={() =>
+                                setSelectedConstructEntityIds((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(construct.entityId)) next.delete(construct.entityId);
+                                  else next.add(construct.entityId);
+                                  return next;
+                                })
+                              }
+                              className="ml-4 rev-card p-2.5 flex items-center justify-between gap-2 cursor-pointer"
+                              style={{
+                                borderColor: cChecked ? 'var(--rev-accent-border)' : undefined,
+                                backgroundColor: cChecked ? 'var(--rev-accent-soft)' : undefined,
+                              }}
+                            >
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <input
+                                  type="checkbox"
+                                  checked={cChecked}
+                                  onChange={() => {}}
+                                  style={{ accentColor: 'var(--rev-accent)' }}
+                                />
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <span className="font-bold text-xs truncate" style={{ color: 'var(--rev-text-bright)' }}>
+                                      {cName}
+                                    </span>
+                                    <span className="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider border border-teal-700/70 bg-teal-950/60 text-teal-300 shrink-0">
+                                      Construct
+                                    </span>
+                                  </div>
+                                  <div className="text-[11px] truncate tabular-nums" style={{ color: 'var(--rev-text-muted)' }}>
+                                    VG {construct.state.vigor}/{construct.spec.vigorMax} · AP {construct.state.ap}/{construct.spec.apMax} · EVA {construct.spec.eva} · {construct.spec.range || 'C'}
+                                  </div>
+                                </div>
+                              </div>
+                              <select
+                                value={cSide}
+                                onClick={(e) => e.stopPropagation()}
+                                onChange={(e) =>
+                                  setConstructSideOverrides((prev) => ({
+                                    ...prev,
+                                    [construct.entityId]: e.target.value as CombatantSide,
+                                  }))
+                                }
+                                className="rev-input px-2 py-1 text-[11px] font-bold"
+                              >
+                                <option value="ally">Ally</option>
+                                <option value="enemy">Enemy</option>
+                              </select>
+                            </div>
+                          );
+                        })}
                       </div>
                     );
                   })}
@@ -2127,7 +2478,12 @@ export default function CombatTracker({
               <button
                 type="button"
                 onClick={handleStartCombat}
-                disabled={selectedPcIds.size === 0 && selectedPartyNpcCount === 0 && stagedNpcs.length === 0}
+                disabled={
+                  selectedPcIds.size === 0 &&
+                  selectedConstructCount === 0 &&
+                  selectedPartyNpcCount === 0 &&
+                  stagedNpcs.length === 0
+                }
                 className="rev-btn-primary px-6 py-3 font-bold text-sm shadow-sm disabled:opacity-40 shrink-0"
               >
                 Start Combat Encounter →
@@ -2327,7 +2683,7 @@ export default function CombatTracker({
         if (!attacker) return null;
         const canResolveAttack = attackModal.ability
           ? canUseCombatAbility(attacker, attackModal.ability)
-          : encounter.activeCombatantId === attacker.id;
+          : isCombatantActiveInTurn(encounter, attacker);
         const attackAbilities = attacker.abilities.filter((a) => a.type === 'attack');
         const weapons = attacker.equipmentList.filter(
           (e) => e.slot === 'mainHand' || e.slot === 'offHand' || (e.dmg && String(e.dmg).trim() !== '')
@@ -2660,6 +3016,65 @@ export default function CombatTracker({
               </button>
             </div>
             <div className="p-4 overflow-y-auto space-y-4">
+              {equippedConstructOptions.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-[10px] font-bold uppercase tracking-widest" style={{ color: 'var(--rev-accent-text)' }}>
+                    Equipped Constructs ({equippedConstructOptions.length} · Owner Turn)
+                  </div>
+                  {equippedConstructOptions.map(({ ownerEntry, construct }) => {
+                    const alreadyInCombat = encounter.combatants.some(
+                      (c) =>
+                        c.kind === 'construct' &&
+                        c.ownerCharacterId === ownerEntry.character_id &&
+                        c.constructItemId === construct.item.id
+                    );
+                    const cName = construct.item.customName || construct.item.name;
+                    return (
+                      <div key={construct.entityId} className="rev-inset p-2.5 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-bold text-sm truncate" style={{ color: 'var(--rev-text-bright)' }}>
+                            {cName} <span className="text-xs font-normal" style={{ color: 'var(--rev-text-muted)' }}>({ownerEntry.character.name})</span>
+                          </div>
+                          <div className="text-[11px] tabular-nums" style={{ color: 'var(--rev-text-muted)' }}>
+                            VG {construct.state.vigor}/{construct.spec.vigorMax} · EVA {construct.spec.eva} · AP {construct.state.ap}/{construct.spec.apMax} · {construct.spec.range || 'C'}
+                          </div>
+                        </div>
+                        {alreadyInCombat ? (
+                          <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-1 rounded border" style={{ borderColor: 'var(--rev-border)', color: 'var(--rev-text-muted)' }}>
+                            In Combat
+                          </span>
+                        ) : (
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const created = buildCombatantFromConstruct(ownerEntry.character, construct, 'ally', getAbilities);
+                                commitEncounter((p) => ({ ...p, combatants: [...p.combatants, created] }));
+                                setAddReinforcementOpen(false);
+                              }}
+                              className="rev-btn-secondary px-2.5 py-1 text-xs font-bold"
+                            >
+                              + Ally
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const created = buildCombatantFromConstruct(ownerEntry.character, construct, 'enemy', getAbilities);
+                                commitEncounter((p) => ({ ...p, combatants: [...p.combatants, created] }));
+                                setAddReinforcementOpen(false);
+                              }}
+                              className="rev-btn-primary px-2.5 py-1 text-xs font-bold"
+                            >
+                              + Enemy
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
               {isLeader && partyNpcs.length > 0 && (
                 <div className="space-y-1.5">
                   <div className="text-[10px] font-bold uppercase tracking-widest" style={{ color: 'var(--rev-accent-text)' }}>

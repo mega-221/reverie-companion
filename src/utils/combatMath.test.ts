@@ -1,12 +1,22 @@
 import { describe, expect, it } from 'vitest';
-import type { Combatant } from '../types';
+import type { Character, Combatant } from '../types';
+import { defaultCharacterData } from '../defaults';
 import {
   DEFAULT_BASIC_COMBAT_ABILITIES,
+  buildCombatantFromCharacter,
+  buildCombatantFromConstruct,
   buildCombatantFromNpc,
   calculateCombatAttackModifiers,
+  doesConstructHaveOwnerInEncounter,
   getBasicCombatAbilities,
+  isCombatantActiveInTurn,
   isOffTurnCombatAbility,
 } from './combatMath';
+import {
+  DRAGONFLY_CONSTRUCT_SPEC,
+  buildConstructInventoryItem,
+  getEquippedConstructs,
+} from './constructs';
 import { createBlankNpc, createPartyNpc } from './npcStorage';
 
 describe('combat attack modifier totals', () => {
@@ -90,5 +100,57 @@ describe('NPC basic abilities', () => {
     const partyNpc = createPartyNpc('party-1', { name: 'Sir Garrick' });
     const linkedCombatant = buildCombatantFromNpc(partyNpc, 'ally');
     expect(linkedCombatant.sourceNpcId).toBe(partyNpc.id);
+  });
+});
+
+describe('Construct combat integration', () => {
+  it('builds Dragonfly Construct with AP 1/1, ACP 0/3, Range C, Flamethrower attack, and activates during owner turn', () => {
+    const data = defaultCharacterData();
+    const dfItem = buildConstructInventoryItem(DRAGONFLY_CONSTRUCT_SPEC, { id: 'df-combat-1' });
+    data.items = [dfItem];
+    data.equipment.extra = ['df-combat-1'];
+
+    const owner: Character = {
+      id: 'owner-1',
+      user_id: 'user-1',
+      name: 'Lyra',
+      data,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    };
+
+    const equipped = getEquippedConstructs(owner);
+    expect(equipped).toHaveLength(1);
+
+    const pcCombatant = buildCombatantFromCharacter(
+      owner,
+      'ally',
+      () => undefined,
+      () => []
+    );
+    const constructCombatant = buildCombatantFromConstruct(owner, equipped[0], 'ally', () => []);
+
+    expect(constructCombatant.kind).toBe('construct');
+    expect(constructCombatant.sourceCharacterId).toBeUndefined();
+    expect(constructCombatant.ownerCharacterId).toBe('owner-1');
+    expect(constructCombatant.constructItemId).toBe('df-combat-1');
+    expect(constructCombatant.ap).toBe(1);
+    expect(constructCombatant.apMax).toBe(1);
+    expect(constructCombatant.acpRemaining).toBe(0);
+    expect(constructCombatant.acpMax).toBe(3);
+    expect(constructCombatant.range).toBe('C');
+    expect(constructCombatant.eva).toBe(12);
+    expect(constructCombatant.mov).toBe(4);
+
+    const flamethrower = constructCombatant.abilities.find((a) => a.name === 'Flamethrower');
+    expect(flamethrower).toBeDefined();
+    expect(flamethrower?.sourceKind).toBe('construct');
+    expect(flamethrower?.type).toBe('attack');
+    expect(flamethrower?.range).toBe('C');
+
+    const combatants = [pcCombatant, constructCombatant];
+    expect(doesConstructHaveOwnerInEncounter(combatants, constructCombatant)).toBe(true);
+    expect(isCombatantActiveInTurn({ activeCombatantId: null, combatants }, constructCombatant)).toBe(false);
+    expect(isCombatantActiveInTurn({ activeCombatantId: pcCombatant.id, combatants }, constructCombatant)).toBe(true);
   });
 });

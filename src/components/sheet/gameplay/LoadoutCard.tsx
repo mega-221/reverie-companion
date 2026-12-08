@@ -35,7 +35,7 @@ export default function LoadoutCard({
     return char.data.items.find((i) => i.id === id) || char.data.possessions?.find((i) => i.id === id);
   };
 
-  const handleConstructVitalDelta = (itemId: string, key: 'vigor' | 'tvg' | 'ap', delta: number) => {
+  const handleConstructVitalDelta = (itemId: string, key: 'vigor' | 'tvg' | 'ap' | 'acp', delta: number) => {
     const updated = updateCharacterConstructVital(char.data, itemId, key, delta, getEntryByName);
     if (updated) {
       patch({ items: updated.nextItems });
@@ -246,9 +246,12 @@ export default function LoadoutCard({
   if (expandedInfo?.constructSpec) {
     const { item, label, constructSpec } = expandedInfo;
     const cState = getConstructState(item, constructSpec);
+    const acpCur = cState.acp ?? 0;
+    const acpMaxVal = Math.max(3, constructSpec.acpMax ?? 3);
+    const rangeVal = constructSpec.range || 'C';
     return (
-      <div className="bg-gray-800 border border-gray-700 rounded-xl shadow-sm p-3.5 flex flex-col justify-between gap-2.5 h-full animate-in fade-in zoom-in-95 duration-150">
-        <div className="flex items-start justify-between gap-2 border-b border-gray-700/80 pb-2 shrink-0">
+      <div className="bg-gray-800 border border-gray-700 rounded-xl shadow-sm p-3 flex flex-col justify-between gap-2 h-full animate-in fade-in zoom-in-95 duration-150">
+        <div className="flex items-start justify-between gap-2 border-b border-gray-700/80 pb-1.5 shrink-0">
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
               <span className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">{label}</span>
@@ -269,29 +272,33 @@ export default function LoadoutCard({
           </button>
         </div>
 
-        <div className="grid grid-cols-3 gap-1.5 bg-gray-900/60 border border-gray-700/80 rounded-lg px-2 py-1.5 text-center shrink-0">
+        <div className="grid grid-cols-4 gap-1 bg-gray-900/60 border border-gray-700/80 rounded-lg px-1.5 py-1 text-center shrink-0">
           <div className="flex flex-col items-center justify-center border-r border-gray-700/70">
             <span className="text-[9px] font-bold text-gray-500 uppercase tracking-wider">EVA</span>
-            <span className="text-sm font-bold text-cyan-300">{constructSpec.eva}</span>
+            <span className="text-xs sm:text-sm font-bold text-cyan-300">{constructSpec.eva}</span>
           </div>
           <div className="flex flex-col items-center justify-center border-r border-gray-700/70">
             <span className="text-[9px] font-bold text-gray-500 uppercase tracking-wider">DMG</span>
-            <span className="text-sm font-bold text-red-400">{constructSpec.dmg}</span>
+            <span className="text-xs sm:text-sm font-bold text-red-400">{constructSpec.dmg}</span>
+          </div>
+          <div className="flex flex-col items-center justify-center border-r border-gray-700/70">
+            <span className="text-[9px] font-bold text-gray-500 uppercase tracking-wider">Range</span>
+            <span className="text-xs sm:text-sm font-bold text-green-400">{rangeVal}</span>
           </div>
           <div className="flex flex-col items-center justify-center">
-            <span className="text-[9px] font-bold text-gray-500 uppercase tracking-wider">Movement</span>
-            <span className="text-sm font-bold text-emerald-300">{constructSpec.mov} tiles</span>
+            <span className="text-[9px] font-bold text-gray-500 uppercase tracking-wider">MOV</span>
+            <span className="text-xs sm:text-sm font-bold text-emerald-300">{constructSpec.mov} tiles</span>
           </div>
         </div>
 
-        <div className="bg-black/30 border border-gray-700/80 rounded-lg px-2.5 py-2 flex flex-col gap-2 shrink-0">
+        <div className="bg-black/30 border border-gray-700/80 rounded-lg px-2.5 py-1.5 flex flex-col gap-1.5 shrink-0">
           <CompactVitalMeter
             kind="vigor"
             label="VG"
             current={cState.vigor}
             max={constructSpec.vigorMax}
             temporaryVigor={cState.tvg}
-            barHeightClass="h-2"
+            barHeightClass="h-1.5"
             leftExtra={
               <label className="inline-flex items-center gap-1 text-[9px] font-semibold text-gray-400 cursor-pointer ml-1">
                 <input
@@ -330,21 +337,10 @@ export default function LoadoutCard({
           <CompactVitalMeter
             kind="ap"
             label="AP"
-            subtitle="Action Points"
+            subtitle="Armour"
             current={cState.ap}
-            max={constructSpec.apMax}
-            barHeightClass="h-2"
-            leftExtra={
-              <span
-                className={`text-[9px] font-bold uppercase px-1.5 py-0.5 rounded border ${
-                  cState.ap > 0
-                    ? 'bg-cyan-950/60 border-cyan-800/80 text-cyan-300'
-                    : 'bg-black/40 border-gray-700 text-gray-400'
-                }`}
-              >
-                {cState.ap > 0 ? 'Granted' : 'Spent'}
-              </span>
-            }
+            max={Math.max(1, constructSpec.apMax)}
+            barHeightClass="h-1.5"
             rightExtra={
               <div className="flex items-center gap-1">
                 <button
@@ -352,7 +348,7 @@ export default function LoadoutCard({
                   onClick={() => handleConstructVitalDelta(item.id, 'ap', -1)}
                   disabled={cState.ap <= 0}
                   className="w-5 h-5 rounded border border-gray-700 bg-gray-900 hover:bg-gray-800 disabled:opacity-40 text-gray-300 font-bold text-xs flex items-center justify-center"
-                  aria-label="Spend construct action point"
+                  aria-label="Decrease construct armour points"
                 >
                   −
                 </button>
@@ -360,16 +356,57 @@ export default function LoadoutCard({
                   type="button"
                   onClick={() => handleConstructVitalDelta(item.id, 'ap', 1)}
                   className="w-5 h-5 rounded border border-gray-700 bg-gray-900 hover:bg-gray-800 text-gray-300 font-bold text-xs flex items-center justify-center"
-                  aria-label="Grant construct action point"
+                  aria-label="Increase construct armour points"
                 >
                   +
                 </button>
               </div>
             }
           />
+
+          <div className="flex items-center justify-between gap-2 border-t border-gray-700/60 pt-1 text-[11px] leading-none">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="font-bold uppercase tracking-wider text-gray-200">ACP</span>
+              <span className="text-[10px] text-gray-400">Action Pts</span>
+              <span
+                className={`text-[9px] font-bold uppercase px-1.5 py-0.5 rounded border ${
+                  acpCur > 0
+                    ? 'bg-cyan-950/60 border-cyan-800/80 text-cyan-300'
+                    : 'bg-black/40 border-gray-700 text-gray-400'
+                }`}
+              >
+                {acpCur > 0 ? 'Granted' : 'Spent'}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <span className="font-bold tabular-nums text-gray-100">
+                {acpCur}<span className="font-normal text-gray-500">/{acpMaxVal}</span>
+              </span>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => handleConstructVitalDelta(item.id, 'acp', -1)}
+                  disabled={acpCur <= 0}
+                  className="w-5 h-5 rounded border border-gray-700 bg-gray-900 hover:bg-gray-800 disabled:opacity-40 text-gray-300 font-bold text-xs flex items-center justify-center"
+                  aria-label="Spend construct action point"
+                >
+                  −
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleConstructVitalDelta(item.id, 'acp', 1)}
+                  disabled={acpCur >= acpMaxVal}
+                  className="w-5 h-5 rounded border border-gray-700 bg-gray-900 hover:bg-gray-800 disabled:opacity-40 text-gray-300 font-bold text-xs flex items-center justify-center"
+                  aria-label="Grant construct action point"
+                >
+                  +
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
 
-        <div className="flex flex-col gap-1.5 shrink-0">
+        <div className="flex flex-col gap-1 shrink-0">
           <span className="text-[10px] font-bold text-gray-500 uppercase tracking-widest">Abilities</span>
           {constructSpec.abilities.map((ability) => (
             <div
@@ -379,7 +416,7 @@ export default function LoadoutCard({
               <div className="flex items-baseline justify-between gap-2">
                 <span className="text-xs font-bold text-gray-100">{ability.name}</span>
                 <span className="text-[10px] font-semibold text-gray-400 shrink-0">
-                  {ability.type} · {ability.snCost} SN · {ability.dmg} DMG · {ability.acc} ACC
+                  {ability.type} · Range {ability.range || rangeVal} · {ability.snCost} SN · {ability.dmg} DMG · {ability.acc} ACC
                 </span>
               </div>
               <div className="text-xs text-gray-200 mt-0.5 leading-snug">

@@ -30,7 +30,7 @@ export async function setupObrContextMenu(): Promise<void> {
     ],
     embed: {
       url: '/obr.html?mode=context-vitals',
-      height: 160,
+      height: 184,
     },
   });
 

@@ -56,6 +56,14 @@ function getObrUrlParams(): { mode: ObrUrlMode; tokenId: string | null } {
 
 export default function ObrExtensionApp() {
   const { mode, tokenId: queryTokenId } = useMemo(() => getObrUrlParams(), []);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('obr-context-vitals', mode === 'context-vitals');
+    return () => {
+      document.documentElement.classList.remove('obr-context-vitals');
+    };
+  }, [mode]);
+
   const {
     user,
     username,
@@ -633,12 +641,12 @@ export default function ObrExtensionApp() {
     const link = contextToken?.link ?? null;
 
     if (!obrReady || !sceneReady || (!contextToken && sceneTokens.length === 0)) {
-      return <div className="h-screen overflow-hidden rev-canvas" />;
+      return <div className="w-full h-screen overflow-hidden rev-canvas" />;
     }
 
     if (needsPartyGate) {
       return (
-        <div className="h-screen overflow-hidden rev-canvas pl-10 pr-2 py-2 flex items-center justify-center text-center text-[11px] text-zinc-300">
+        <div className="w-full h-screen overflow-hidden rev-canvas px-3 py-2 flex items-center justify-center text-center text-xs text-zinc-300">
           Open the Reverie extension panel to connect this scene to your party.
         </div>
       );
@@ -646,7 +654,7 @@ export default function ObrExtensionApp() {
 
     if (!contextToken || !link) {
       return (
-        <div className="h-screen overflow-hidden rev-canvas pl-10 pr-2 py-2 flex items-center justify-center text-center text-[11px] text-zinc-400">
+        <div className="w-full h-screen overflow-hidden rev-canvas px-3 py-2 flex items-center justify-center text-center text-xs text-zinc-400">
           Select a single linked token to edit vitals.
         </div>
       );
@@ -662,9 +670,9 @@ export default function ObrExtensionApp() {
       (!isNpcLink || isPartyLeader);
 
     return (
-      <div className="h-screen overflow-hidden rev-canvas pl-10 pr-2 py-2 flex flex-col justify-center gap-1.5 font-sans text-stone-100">
-        <div className="flex items-center justify-between gap-1.5 border-b rev-divider pb-1">
-          <span className="font-cinzel font-bold text-xs text-stone-100 truncate">
+      <div className="w-full h-screen overflow-hidden rev-canvas px-3 py-2 flex flex-col justify-center gap-2 font-sans text-stone-100">
+        <div className="flex items-center justify-between gap-2 border-b rev-divider pb-1.5">
+          <span className="font-cinzel font-bold text-xs text-stone-100 truncate min-w-0">
             {snapshot?.name || link.characterName}
           </span>
           <span
@@ -681,7 +689,7 @@ export default function ObrExtensionApp() {
         </div>
 
         {!canViewDetails ? (
-          <div className="text-[11px] text-zinc-400 py-1">
+          <div className="text-xs text-zinc-400 py-1">
             Party NPC vitals are only visible to the party leader.
           </div>
         ) : snapshot ? (
@@ -698,7 +706,7 @@ export default function ObrExtensionApp() {
         ) : loadingData ? (
           <div className="h-20" />
         ) : (
-          <div className="text-[11px] text-zinc-400 py-1">
+          <div className="text-xs text-zinc-400 py-1">
             {isNpcLink
               ? 'NPC not found in party NPC Storage.'
               : isConstructLink

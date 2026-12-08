@@ -15,12 +15,16 @@ export const DRAGONFLY_CONSTRUCT_SPEC: ConstructSpec = {
   apMax: 1,
   vigorMax: 8,
   dmg: '1',
+  range: 'C',
   mov: 4,
   burden: 0,
+  acpMax: 3,
   abilities: [
     {
       name: 'Flamethrower',
       type: 'Ranged Attack',
+      range: 'C',
+      speed: '>',
       snCost: 0,
       dmg: '+0',
       acc: '+0',
@@ -35,6 +39,28 @@ const CONSTRUCT_SPEC_BY_NAME = new Map<string, ConstructSpec>(
   CONSTRUCT_SPECS.map((spec) => [spec.name.toLowerCase(), spec])
 );
 
+function mergeConstructWithBuiltin(rawSpec: ConstructSpec): ConstructSpec {
+  const builtin = CONSTRUCT_SPEC_BY_NAME.get(rawSpec.name.trim().toLowerCase());
+  const acpMax = Math.max(1, rawSpec.acpMax ?? builtin?.acpMax ?? 3);
+  const range = rawSpec.range || builtin?.range || 'C';
+  const abilities = (rawSpec.abilities || []).map((ab) => {
+    const builtinAb = builtin?.abilities.find(
+      (b) => b.name.trim().toLowerCase() === ab.name.trim().toLowerCase()
+    );
+    return {
+      ...ab,
+      range: ab.range || builtinAb?.range || range,
+      speed: ab.speed || builtinAb?.speed || '>',
+    };
+  });
+  return {
+    ...rawSpec,
+    range,
+    acpMax,
+    abilities,
+  };
+}
+
 export const BUILTIN_CONSTRUCT_ENTRIES: CompendiumEntry[] = CONSTRUCT_SPECS.map((spec) => ({
   id: `builtin-construct-${spec.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
   type: 'item',
@@ -47,20 +73,23 @@ export const BUILTIN_CONSTRUCT_ENTRIES: CompendiumEntry[] = CONSTRUCT_SPECS.map(
     apMax: spec.apMax,
     vigorMax: spec.vigorMax,
     dmg: spec.dmg,
+    range: spec.range || 'C',
     mov: spec.mov,
     burden: spec.burden,
+    acpMax: spec.acpMax ?? 3,
     constructStats: spec,
     abilities: spec.abilities,
-    effect: `Construct (EVA ${spec.eva}, AP ${spec.apMax}, ${spec.vigorMax} VG, ${spec.dmg} DMG, ${spec.mov} tiles movement).`,
+    effect: `Construct (EVA ${spec.eva}, AP ${spec.apMax}, ${spec.vigorMax} VG, ${spec.dmg} DMG, Range ${spec.range || 'C'}, ${spec.mov} tiles movement).`,
   },
 }));
 
 export function createInitialConstructState(spec: ConstructSpec): ConstructState {
-  // Construct action points start spent by default (0 available until granted via Echo abilities)
+  // AP = Armour Points (starts full); ACP = Action Points (starts spent at 0 until granted via Echo abilities)
   return {
     vigor: Math.max(1, spec.vigorMax),
     tvg: 0,
-    ap: 0,
+    ap: Math.max(0, spec.apMax),
+    acp: 0,
   };
 }
 
@@ -82,20 +111,22 @@ export function getConstructSpec(
   if ('data' in itemOrName && itemOrName.data) {
     const data = itemOrName.data;
     if (data.constructStats && typeof data.constructStats === 'object') {
-      return data.constructStats as ConstructSpec;
+      return mergeConstructWithBuiltin(data.constructStats as ConstructSpec);
     }
     const subtype = String(data.subtype || '').toLowerCase();
     if (data.isConstruct || subtype === 'construct') {
-      return {
+      return mergeConstructWithBuiltin({
         name: itemOrName.name,
         eva: Number(data.eva ?? 10) || 10,
         apMax: Math.max(0, Number(data.apMax ?? data.ap ?? 1) || 0),
         vigorMax: Math.max(1, Number(data.vigorMax ?? 1) || 1),
         dmg: String(data.dmg ?? '1'),
+        range: typeof data.range === 'string' && data.range.trim() ? data.range.trim() : 'C',
         mov: Math.max(0, Number(data.mov ?? 4) || 0),
         burden: Number(data.burden ?? 0) || 0,
+        acpMax: Math.max(1, Number(data.acpMax ?? 3) || 3),
         abilities: Array.isArray(data.abilities) ? (data.abilities as ConstructAbility[]) : [],
-      };
+      });
     }
     return CONSTRUCT_SPEC_BY_NAME.get(itemOrName.name.trim().toLowerCase()) ?? null;
   }
@@ -103,7 +134,7 @@ export function getConstructSpec(
   // InventoryItem shape
   const item = itemOrName as InventoryItem;
   if (item.constructStats) {
-    return item.constructStats;
+    return mergeConstructWithBuiltin(item.constructStats);
   }
   const byName = CONSTRUCT_SPEC_BY_NAME.get(item.name.trim().toLowerCase());
   if (byName) return byName;
@@ -129,27 +160,48 @@ export function getConstructState(
 ): ConstructState {
   const raw = item?.constructState;
   const maxVg = Math.max(1, spec.vigorMax);
+  const maxAp = Math.max(0, spec.apMax);
+  const maxAcp = Math.max(3, spec.acpMax ?? 3);
+
   if (!raw || typeof raw !== 'object') {
     return createInitialConstructState(spec);
   }
+
   const rawVg = typeof raw.vigor === 'number' && Number.isFinite(raw.vigor) ? raw.vigor : maxVg;
   const rawTvg = typeof raw.tvg === 'number' && Number.isFinite(raw.tvg) ? Math.max(0, raw.tvg) : 0;
-  // AP spent by default unless explicitly set
-  const rawAp = typeof raw.ap === 'number' && Number.isFinite(raw.ap) ? Math.max(0, raw.ap) : 0;
+  // Migrate legacy constructState records that lacked the separate `acp` field so Armour AP initializes full
+  const hasAcpField = typeof raw.acp === 'number' && Number.isFinite(raw.acp);
+  const rawAp = hasAcpField
+    ? (typeof raw.ap === 'number' && Number.isFinite(raw.ap) ? Math.max(0, raw.ap) : maxAp)
+    : maxAp;
+  const rawAcp = hasAcpField ? Math.max(0, Math.min(maxAcp, raw.acp as number)) : 0;
 
   return {
     vigor: Math.max(-maxVg, Math.min(maxVg, rawVg)),
     tvg: rawTvg,
     ap: rawAp,
+    acp: rawAcp,
   };
 }
 
 export function adjustConstructState(
   current: ConstructState,
   spec: ConstructSpec,
-  key: 'vigor' | 'tvg' | 'ap',
+  key: 'vigor' | 'tvg' | 'ap' | 'acp',
   delta: number
 ): ConstructState {
+  const maxAcp = Math.max(3, spec.acpMax ?? 3);
+  const currentAcp = Math.max(0, Math.min(maxAcp, current.acp ?? 0));
+
+  if (key === 'acp') {
+    return {
+      vigor: current.vigor,
+      tvg: current.tvg,
+      ap: current.ap,
+      acp: Math.max(0, Math.min(maxAcp, currentAcp + delta)),
+    };
+  }
+
   const outcome = applyVitalTrackerDelta(
     {
       vigor: current.vigor,
@@ -172,6 +224,7 @@ export function adjustConstructState(
     vigor: outcome.vigor,
     tvg: outcome.tvg,
     ap: outcome.ap,
+    acp: currentAcp,
   };
 }
 
@@ -187,6 +240,7 @@ export function buildConstructInventoryItem(
     subtype: 'Construct',
     burden: spec.burden,
     dmg: spec.dmg,
+    range: spec.range || 'C',
     isConstruct: true,
     constructStats: spec,
     constructState: overrides?.constructState ?? createInitialConstructState(spec),
@@ -269,7 +323,7 @@ export function getEquippedConstructs(
 export function updateCharacterConstructVital(
   data: CharacterData,
   itemId: string,
-  key: 'vigor' | 'tvg' | 'ap',
+  key: 'vigor' | 'tvg' | 'ap' | 'acp',
   delta: number,
   getEntryByName?: (name: string) => CompendiumEntry | undefined
 ): {
@@ -291,7 +345,8 @@ export function updateCharacterConstructVital(
     isConstruct: true,
     category: item.category || 'equipment',
     subtype: item.subtype || 'Construct',
-    constructStats: item.constructStats ?? spec,
+    range: item.range || spec.range || 'C',
+    constructStats: spec,
     constructState: nextState,
   };
 

@@ -21,6 +21,7 @@ import {
   vigorMax,
 } from '../calc';
 import { safeCharacterData } from './characterSync';
+import type { EquippedConstructEntry } from './constructs';
 
 export type StatusMeta = {
   key: CombatStatusKey;
@@ -573,6 +574,134 @@ export function buildCombatantFromNpc(
     equipmentList,
     abilities,
   };
+}
+
+function normalizeConstructAbilityType(rawType?: string): CombatAbility['type'] {
+  const normalized = String(rawType || '').trim().toLowerCase();
+  if (normalized.includes('attack')) return 'attack';
+  if (normalized.includes('defen')) return 'defensive';
+  if (normalized.includes('passive')) return 'passive';
+  return 'utility';
+}
+
+export function buildCombatantFromConstruct(
+  ownerChar: Character,
+  constructEntry: EquippedConstructEntry,
+  side: CombatantSide,
+  getAbilities?: () => CompendiumEntry[]
+): Combatant {
+  const { item, spec, state } = constructEntry;
+  const displayName = item.customName || item.name || spec.name;
+  const ownerName = ownerChar.name || 'Owner';
+  const acpMaxVal = Math.max(3, spec.acpMax ?? 3);
+  const apMaxVal = Math.max(0, spec.apMax);
+  const vMaxVal = Math.max(1, spec.vigorMax);
+  const constructRange = spec.range || 'C';
+
+  const equipmentList: CombatEquipmentItem[] = [
+    {
+      id: item.id,
+      slot: 'mainHand',
+      name: displayName,
+      category: 'construct',
+      subtype: 'Construct',
+      dmg: spec.dmg,
+      range: constructRange,
+      ap: apMaxVal,
+      effect: `Construct · ${spec.dmg} DMG · Range ${constructRange}`,
+    },
+  ];
+
+  const constructAbilities: CombatAbility[] = (spec.abilities || []).map((ab, idx) => ({
+    id: `construct-${item.id}-${idx}-${ab.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+    name: ab.name,
+    sourceKind: 'construct',
+    type: normalizeConstructAbilityType(ab.type),
+    speed: ab.speed || '>',
+    range: ab.range || constructRange,
+    snCost: Number(ab.snCost || 0) || 0,
+    acc: ab.acc || '+0',
+    dmg: ab.dmg || '+0',
+    effect: ab.effect || '',
+  }));
+
+  const existingNames = new Set(constructAbilities.map((ab) => ab.name.trim().toLowerCase()));
+  const basicAbs = getBasicCombatAbilities(getAbilities).filter(
+    (ab) => !existingNames.has(ab.name.trim().toLowerCase())
+  );
+
+  return {
+    id: `construct-${ownerChar.id}-${item.id}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    side,
+    kind: 'construct',
+    ownerCharacterId: ownerChar.id,
+    constructItemId: item.id,
+    range: constructRange,
+    name: displayName,
+    subtitle: `Construct (${ownerName})`,
+    tier: 0,
+    classRank: 0,
+    attributes: { grt: 0, ref: 0, int: 0, psy: 0 },
+    vigor: Math.max(-vMaxVal, Math.min(vMaxVal, state.vigor)),
+    vigorMax: vMaxVal,
+    strain: 0,
+    strainMax: 0,
+    dp: 0,
+    dpMax: 0,
+    ap: Math.max(0, state.ap),
+    apMax: apMaxVal,
+    tmv: Math.max(0, state.tvg),
+    eva: spec.eva,
+    acc: 0,
+    mov: spec.mov,
+    armourPenalty: 0,
+    hasActed: false,
+    moveActionsMax: 1,
+    moveActionsRemaining: 0,
+    acpMax: acpMaxVal,
+    acpRemaining: Math.max(0, Math.min(acpMaxVal, state.acp ?? 0)),
+    reactionMax: 0,
+    reactionsRemaining: 0,
+    statuses: [],
+    mainHandMode: '1H',
+    equipmentList,
+    abilities: [...constructAbilities, ...basicAbs],
+  };
+}
+
+export function doesConstructHaveOwnerInEncounter(
+  combatants: Combatant[],
+  combatant: Combatant
+): boolean {
+  if (combatant.kind !== 'construct' || !combatant.ownerCharacterId) return false;
+  return combatants.some(
+    (c) => c.kind === 'pc' && c.sourceCharacterId === combatant.ownerCharacterId
+  );
+}
+
+export function isConstructActiveWithOwner(
+  encounter: { activeCombatantId: string | null; combatants: Combatant[] },
+  combatant: Combatant
+): boolean {
+  if (combatant.kind !== 'construct' || !combatant.ownerCharacterId || !encounter.activeCombatantId) {
+    return false;
+  }
+  const active = encounter.combatants.find((c) => c.id === encounter.activeCombatantId);
+  return Boolean(
+    active &&
+      active.kind === 'pc' &&
+      active.sourceCharacterId === combatant.ownerCharacterId
+  );
+}
+
+export function isCombatantActiveInTurn(
+  encounter: { activeCombatantId: string | null; combatants: Combatant[] },
+  combatant: Combatant
+): boolean {
+  return (
+    encounter.activeCombatantId === combatant.id ||
+    isConstructActiveWithOwner(encounter, combatant)
+  );
 }
 
 export type TargetAttackOutcome = {
