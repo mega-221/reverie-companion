@@ -1,6 +1,7 @@
 import { supabase } from '../supabase';
 import { sendEphemeralBroadcast } from '../hooks/useVisibilityRealtime';
 import { safeCharacterData, saveAndMirrorCharacter } from './characterSync';
+import { isConstructItem } from './constructs';
 import type {
   AllowedEditor,
   Character,
@@ -12,6 +13,19 @@ import type {
 
 export const ITEM_TRANSFER_PREFIX = '::REVERIE_TRANSFER::';
 export const ITEM_TRANSFER_ACK_PREFIX = '::REVERIE_TRANSFER_ACK::';
+export const LEADER_ITEM_GIFT_PREFIX = '::REVERIE_LEADER_GIFT::';
+
+export type PartyLeaderItemGift = {
+  giftId: string;
+  partyId: string;
+  partyName: string;
+  leaderUserId: string;
+  leaderName: string;
+  targetUserIds: string[];
+  item: InventoryItem;
+  message?: string;
+  createdAt: string;
+};
 
 export type PartyTransferOffer = {
   offerId: string;
@@ -83,11 +97,37 @@ export function parseItemTransferAck(content: string): PartyTransferAck | null {
   }
 }
 
+export function serializeLeaderItemGift(gift: PartyLeaderItemGift): string {
+  return `${LEADER_ITEM_GIFT_PREFIX}${JSON.stringify(gift)}`;
+}
+
+export function isLeaderItemGiftContent(content: string): boolean {
+  return typeof content === 'string' && content.startsWith(LEADER_ITEM_GIFT_PREFIX);
+}
+
+export function parseLeaderItemGift(content: string): PartyLeaderItemGift | null {
+  if (!isLeaderItemGiftContent(content)) return null;
+  try {
+    const parsed = JSON.parse(content.slice(LEADER_ITEM_GIFT_PREFIX.length));
+    if (!parsed || typeof parsed !== 'object' || !parsed.giftId || !parsed.item) return null;
+    return parsed as PartyLeaderItemGift;
+  } catch {
+    return null;
+  }
+}
+
+export function getLeaderGiftAckKey(giftId: string, recipientUserId: string): string {
+  return `${giftId}:${recipientUserId}`;
+}
+
 export function getItemDisplayLabel(item: Pick<InventoryItem, 'name' | 'customName'>): string {
   return item.customName?.trim() ? item.customName.trim() : item.name;
 }
 
 function isSameItemMetadata(a: InventoryItem, b: InventoryItem): boolean {
+  if (a.isConstruct || b.isConstruct || isConstructItem(a) || isConstructItem(b)) {
+    return false;
+  }
   return (
     a.name === b.name &&
     (a.customName || '') === (b.customName || '') &&
@@ -115,6 +155,25 @@ export function addTransferredItemToData(
 ): { patch: Partial<CharacterData>; nextData: CharacterData } {
   const safe = safeCharacterData(data);
   const qtyToAdd = Math.max(1, Math.trunc(transferredItem.qty || 1));
+
+  if (transferredItem.isConstruct || isConstructItem(transferredItem)) {
+    const newConstructs: InventoryItem[] = [];
+    for (let i = 0; i < qtyToAdd; i++) {
+      newConstructs.push({
+        ...transferredItem,
+        id: crypto.randomUUID(),
+        qty: 1,
+        isConstruct: true,
+        constructState: transferredItem.constructState
+          ? { ...transferredItem.constructState }
+          : undefined,
+      });
+    }
+    const nextItems = [...safe.items, ...newConstructs];
+    const nextData: CharacterData = { ...safe, items: nextItems };
+    return { patch: { items: nextItems }, nextData };
+  }
+
   const incomingClean: InventoryItem = {
     ...transferredItem,
     id: crypto.randomUUID(),
@@ -609,6 +668,175 @@ export async function executePartyTransferAction(params: {
     const { vigorMax, strainMax, dpMax, apMax } = await import('../calc');
     const td = delivery.targetChar.data;
     sendEphemeralBroadcast(`party-sync:${offer.partyId}`, 'party:vitals', {
+      character_id: delivery.targetChar.id,
+      name: delivery.targetChar.name,
+      vigor: td.trackers.vigor,
+      vigorMax: vigorMax(td),
+      strain: td.trackers.strain,
+      strainMax: strainMax(td),
+      dp: td.trackers.dp,
+      dpMax: dpMax(td),
+      ap: td.trackers.ap ?? 0,
+      apMax: apMax(td, getEntryByName),
+      updated_at: delivery.targetChar.updated_at,
+    });
+  }
+
+  return { ok: true, updatedChar: delivery.targetChar };
+}
+
+export async function dispatchPartyLeaderItemGift(params: {
+  giftId?: string;
+  partyId: string;
+  partyName: string;
+  leaderUserId: string;
+  leaderName: string;
+  targetUserIds: string[];
+  item: InventoryItem;
+  message?: string;
+  createdAt?: string;
+}): Promise<{ ok: boolean; error?: string; gift?: PartyLeaderItemGift; chatMessage?: PartyMessage }> {
+  const {
+    giftId = crypto.randomUUID(),
+    partyId,
+    partyName,
+    leaderUserId,
+    leaderName,
+    targetUserIds,
+    item,
+    message,
+    createdAt = new Date().toISOString(),
+  } = params;
+
+  const gift: PartyLeaderItemGift = {
+    giftId,
+    partyId,
+    partyName,
+    leaderUserId,
+    leaderName: leaderName || 'Party Leader',
+    targetUserIds,
+    item,
+    message: message?.trim() || undefined,
+    createdAt,
+  };
+
+  const chatMessage: PartyMessage = {
+    id: crypto.randomUUID(),
+    party_id: partyId,
+    user_id: leaderUserId,
+    username: leaderName || 'Party Leader',
+    content: serializeLeaderItemGift(gift),
+    created_at: createdAt,
+  };
+
+  const { error } = await supabase.from('party_messages').insert(chatMessage);
+  if (error) {
+    return { ok: false, error: error.message };
+  }
+
+  sendEphemeralBroadcast(`party-sync:${partyId}`, 'party:chat', chatMessage);
+  return { ok: true, gift, chatMessage };
+}
+
+export async function getLeaderGiftAckForUser(params: {
+  partyId: string;
+  giftId: string;
+  recipientUserId: string;
+}): Promise<PartyTransferAck | null> {
+  const { partyId, giftId, recipientUserId } = params;
+  const ackKey = getLeaderGiftAckKey(giftId, recipientUserId);
+  const { data: existingMsgs } = await supabase
+    .from('party_messages')
+    .select('content')
+    .eq('party_id', partyId)
+    .ilike('content', `%${ackKey}%`);
+
+  if (!existingMsgs) return null;
+  for (const row of existingMsgs as Array<{ content: string }>) {
+    const parsed = parseItemTransferAck(row.content);
+    if (parsed && parsed.offerId === ackKey) {
+      return parsed;
+    }
+  }
+  return null;
+}
+
+export async function claimOrRejectLeaderGift(params: {
+  giftId: string;
+  partyId: string;
+  item: InventoryItem;
+  action: 'claim' | 'reject';
+  targetCharacterId?: string;
+  actorUserId: string;
+  actorUsername: string;
+  getEntryByName?: (name: string) => any;
+}): Promise<{ ok: boolean; error?: string; updatedChar?: Character }> {
+  const {
+    giftId,
+    partyId,
+    item,
+    action,
+    targetCharacterId,
+    actorUserId,
+    actorUsername,
+    getEntryByName,
+  } = params;
+
+  const existingAck = await getLeaderGiftAckForUser({
+    partyId,
+    giftId,
+    recipientUserId: actorUserId,
+  });
+
+  if (existingAck) {
+    return { ok: false, error: 'You have already responded to this item gift.' };
+  }
+
+  const ackKey = getLeaderGiftAckKey(giftId, actorUserId);
+
+  if (action === 'reject') {
+    const ackRes = await postPartyTransferAck({
+      partyId,
+      offerId: ackKey,
+      action: 'returned',
+      actorUserId,
+      actorName: actorUsername || 'Player',
+    });
+    return ackRes.ok
+      ? { ok: true }
+      : { ok: false, error: ackRes.error || 'Could not decline item gift.' };
+  }
+
+  if (!targetCharacterId) {
+    return { ok: false, error: 'Select a character to receive this item.' };
+  }
+
+  const delivery = await deliverTransferredItemToEditableCharacter({
+    targetCharacterId,
+    transferredItem: item,
+    actorUserId,
+  });
+
+  if (!delivery.ok) {
+    return { ok: false, error: delivery.error || 'Could not add item to character Backpack.' };
+  }
+
+  const ackRes = await postPartyTransferAck({
+    partyId,
+    offerId: ackKey,
+    action: 'claimed',
+    actorUserId,
+    actorName: actorUsername || delivery.targetChar?.name || 'Player',
+  });
+
+  if (!ackRes.ok) {
+    return { ok: false, error: ackRes.error || 'Item added, but failed to record gift receipt.' };
+  }
+
+  if (delivery.targetChar && getEntryByName) {
+    const { vigorMax, strainMax, dpMax, apMax } = await import('../calc');
+    const td = delivery.targetChar.data;
+    sendEphemeralBroadcast(`party-sync:${partyId}`, 'party:vitals', {
       character_id: delivery.targetChar.id,
       name: delivery.targetChar.name,
       vigor: td.trackers.vigor,

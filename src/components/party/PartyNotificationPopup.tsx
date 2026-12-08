@@ -87,7 +87,8 @@ export default function PartyNotificationPopup({
     rendered?.type === 'give' &&
     Boolean(rendered.grantResource) &&
     typeof rendered.grantAmount === 'number' &&
-    rendered.grantAmount > 0;
+    rendered.grantAmount > 0 &&
+    (rendered.grantResource !== 'item' || Boolean(rendered.grantItem));
   const isCrisis = rendered?.type === 'crisis';
   const isItemTransfer = rendered?.type === 'item_transfer' && Boolean(rendered.itemTransfer);
   const isActionable = isGive || isCrisis || isItemTransfer;
@@ -197,16 +198,57 @@ export default function PartyNotificationPopup({
           {isGive && (
             <div className="rev-inset flex flex-col gap-2.5 px-4 py-3">
               <div className="flex items-center justify-between gap-3">
-                <span className="text-xs font-bold uppercase tracking-wider" style={{ color: 'var(--rev-text-muted)' }}>
-                  Gift Offered
+                <span className="text-xs font-bold uppercase tracking-wider shrink-0" style={{ color: 'var(--rev-text-muted)' }}>
+                  {rendered.grantResource === 'item' ? 'Item Offered' : 'Gift Offered'}
                 </span>
-                <span
-                  className="font-bold text-lg tabular-nums"
-                  style={{ color: 'var(--rev-accent-text)' }}
-                >
-                  +{rendered.grantAmount} {resourceLabel}
-                </span>
+                {rendered.grantResource === 'item' && rendered.grantItem ? (
+                  <span
+                    className="font-bold text-sm sm:text-base text-right"
+                    style={{ color: 'var(--rev-accent-text)' }}
+                  >
+                    {rendered.grantAmount}× {getItemDisplayLabel(rendered.grantItem)}
+                  </span>
+                ) : (
+                  <span
+                    className="font-bold text-lg tabular-nums"
+                    style={{ color: 'var(--rev-accent-text)' }}
+                  >
+                    +{rendered.grantAmount} {resourceLabel}
+                  </span>
+                )}
               </div>
+
+              {rendered.grantResource === 'item' && rendered.grantItem && (
+                <div className="text-[11px] leading-snug space-y-1" style={{ color: 'var(--rev-text-muted)' }}>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {rendered.grantItem.isConstruct && (
+                      <span className="text-[9px] font-extrabold uppercase tracking-wider px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/40">
+                        Construct
+                      </span>
+                    )}
+                    {rendered.grantItem.category && (
+                      <span className="capitalize">{rendered.grantItem.category}</span>
+                    )}
+                    {rendered.grantItem.subtype && !rendered.grantItem.isConstruct && (
+                      <span>· {rendered.grantItem.subtype}</span>
+                    )}
+                    {rendered.grantItem.dmg && <span>· DMG {rendered.grantItem.dmg}</span>}
+                    {typeof rendered.grantItem.burden === 'number' && rendered.grantItem.burden > 0 && (
+                      <span>· Burden {rendered.grantItem.burden}</span>
+                    )}
+                    {rendered.grantItem.constructStats && (
+                      <span>
+                        · EVA {rendered.grantItem.constructStats.eva} · VG {rendered.grantItem.constructStats.vigorMax} · AP {rendered.grantItem.constructStats.apMax}
+                      </span>
+                    )}
+                  </div>
+                  {(rendered.grantItem.effect || rendered.grantItem.description) && (
+                    <div className="line-clamp-2" style={{ color: 'var(--rev-text-secondary)' }}>
+                      {rendered.grantItem.effect || rendered.grantItem.description}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {giveTargets && giveTargets.length > 1 && (
                 <label className="flex flex-col gap-1 text-xs" style={{ color: 'var(--rev-text-muted)' }}>

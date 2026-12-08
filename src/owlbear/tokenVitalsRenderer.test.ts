@@ -113,10 +113,11 @@ import {
   type Text as ObrTextItem,
 } from '@owlbear-rodeo/sdk';
 import { getStoredThemeId, getThemeById } from '../theme/themes';
-import { VITAL_BAR_META_KEY } from './constants';
+import { TOKEN_LINK_META_KEY, VITAL_BAR_META_KEY } from './constants';
 import {
   buildTokenVitalItems,
   pushRoundedRectCommands,
+  readTokenLink,
   readVitalBarMeta,
   resolveEffectiveVitalsPosition,
 } from './tokenVitalsRenderer';
@@ -373,5 +374,79 @@ describe('tokenVitalsRenderer canvas cards and segments', () => {
     pushRoundedRectCommands(fallbackCmds, 0, 0, 10, 5, 0);
     expect(fallbackCmds.some((c) => c[0] === Command.QUAD)).toBe(false);
     expect(fallbackCmds).toHaveLength(5);
+  });
+
+  it('reads construct token links and renders only VG + AP on construct tokens', () => {
+    const rawToken = buildImage(
+      { width: 150, height: 150, mime: 'image/png', url: 'https://example.com/df.png' },
+      { dpi: 150, offset: { x: 0, y: 0 } }
+    )
+      .id('tok-construct')
+      .name('Dragonfly Construct')
+      .metadata({
+        [TOKEN_LINK_META_KEY]: {
+          characterId: 'construct:char-1:item-1',
+          characterName: 'Dragonfly Construct',
+          entityKind: 'construct',
+          ownerCharacterId: 'char-1',
+          constructItemId: 'item-1',
+          showVitals: true,
+          showAp: true,
+          position: 'bottom',
+          positionMode: 'default',
+          updatedAt: '2026-01-01T00:00:00Z',
+        },
+      })
+      .build() as Image;
+
+    const parsed = readTokenLink(rawToken);
+    expect(parsed?.entityKind).toBe('construct');
+    expect(parsed?.ownerCharacterId).toBe('char-1');
+    expect(parsed?.constructItemId).toBe('item-1');
+
+    const snapshot: ObrVitalsSnapshot = {
+      characterId: 'construct:char-1:item-1',
+      entityKind: 'construct',
+      name: 'Dragonfly Construct',
+      vigor: 8,
+      tvg: 0,
+      vigorMax: 8,
+      strain: 0,
+      strainMax: 0,
+      dp: 0,
+      dpMax: 0,
+      ap: 0,
+      apMax: 1,
+      updatedAt: '2026-01-01T00:00:00Z',
+    };
+
+    const items = buildTokenVitalItems(
+      rawToken,
+      parsed!,
+      snapshot,
+      {
+        min: { x: -75, y: -75 },
+        max: { x: 75, y: 75 },
+        center: { x: 0, y: 0 },
+        width: 150,
+        height: 150,
+      },
+      150,
+      'sig-construct',
+      getThemeById(getStoredThemeId()).colors,
+      'bottom'
+    );
+
+    const backdrops = items.filter(
+      (item): item is Path => item.type === 'PATH' && readVitalBarMeta(item)?.part === 'backdrop'
+    );
+    expect(backdrops).toHaveLength(1);
+    expect(readVitalBarMeta(backdrops[0])?.vitalKey).toBe('vigor');
+
+    const apText = items.find(
+      (item): item is ObrTextItem =>
+        item.type === 'TEXT' && readVitalBarMeta(item)?.part === 'ap_text'
+    );
+    expect(apText?.text.plainText).toBe('AP 0');
   });
 });

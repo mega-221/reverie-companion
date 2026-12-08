@@ -22,7 +22,13 @@ import {
   saveAndMirrorCharacter,
 } from './utils/characterSync';
 import { createCharacterSheetExport } from './utils/characterSheetTransfer';
-import { executePartyTransferAction } from './utils/itemTransfer';
+import {
+  addTransferredItemToData,
+  executePartyTransferAction,
+  getLeaderGiftAckForUser,
+  getLeaderGiftAckKey,
+  postPartyTransferAck,
+} from './utils/itemTransfer';
 import { applyVitalTrackerDelta, buildCharacterVitalsPayload } from './utils/vitalMath';
 import { vigorMax, strainMax, dpMax, apMax } from './calc';
 import {
@@ -1097,7 +1103,65 @@ export default function CharacterSheet({
         queueCount={notificationQueue.length}
         giveTargets={canEdit ? [{ id: char.id, name: char.name || 'Unnamed Character' }] : []}
         onRespondGive={async (notif, accepted) => {
-          if (!accepted || !canEdit || !charRef.current) return;
+          if (!canEdit || !charRef.current) return;
+
+          if (notif.grantResource === 'item' && notif.grantItem) {
+            const actorUserId = currentUserId || charRef.current.user_id;
+            const actorName = currentUsername || charRef.current.name || 'Player';
+            if (notif.leaderGiftOfferId && notif.partyId) {
+              const existingAck = await getLeaderGiftAckForUser({
+                partyId: notif.partyId,
+                giftId: notif.leaderGiftOfferId,
+                recipientUserId: actorUserId,
+              });
+              if (existingAck) {
+                if (accepted) {
+                  throw new Error('You have already responded to this item gift.');
+                }
+                return;
+              }
+            }
+
+            if (!accepted) {
+              if (notif.leaderGiftOfferId && notif.partyId) {
+                await postPartyTransferAck({
+                  partyId: notif.partyId,
+                  offerId: getLeaderGiftAckKey(notif.leaderGiftOfferId, actorUserId),
+                  action: 'returned',
+                  actorUserId,
+                  actorName,
+                });
+              }
+              return;
+            }
+
+            const qty = Math.max(1, Math.trunc(notif.grantAmount || notif.grantItem.qty || 1));
+            const { patch: itemPatch } = addTransferredItemToData(charRef.current.data, {
+              ...notif.grantItem,
+              qty,
+            });
+            patch(itemPatch);
+
+            if (debounceSaveTimerRef.current !== null) {
+              window.clearTimeout(debounceSaveTimerRef.current);
+              debounceSaveTimerRef.current = null;
+            }
+            if (charRef.current) {
+              await persistCharacterToDb(charRef.current);
+            }
+            if (notif.leaderGiftOfferId && notif.partyId) {
+              await postPartyTransferAck({
+                partyId: notif.partyId,
+                offerId: getLeaderGiftAckKey(notif.leaderGiftOfferId, actorUserId),
+                action: 'claimed',
+                actorUserId,
+                actorName,
+              });
+            }
+            return;
+          }
+
+          if (!accepted) return;
           const amount = Math.max(1, Math.trunc(notif.grantAmount || 0));
           if (amount <= 0) return;
 

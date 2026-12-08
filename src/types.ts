@@ -54,8 +54,10 @@ export type PartyNotificationPayload = {
   message: string;
   skill?: string;
   challengeLevel?: number;
-  grantResource?: 'xp' | 'dp';
+  grantResource?: 'xp' | 'dp' | 'item';
   grantAmount?: number;
+  grantItem?: InventoryItem;
+  leaderGiftOfferId?: string;
   itemTransfer?: {
     offerId: string;
     partyId: string;
@@ -86,6 +88,32 @@ export type PartyVitalsSyncPayload = {
   updated_at: string;
 };
 
+export type ConstructAbility = {
+  name: string;
+  type: string;
+  snCost: number;
+  dmg: string;
+  acc: string;
+  effect: string;
+};
+
+export type ConstructSpec = {
+  name: string;
+  eva: number;
+  apMax: number;
+  vigorMax: number;
+  dmg: string;
+  mov: number;
+  burden: number;
+  abilities: ConstructAbility[];
+};
+
+export type ConstructState = {
+  vigor: number;
+  tvg: number;
+  ap: number;
+};
+
 export type InventoryItem = {
   id: string;
   name: string;
@@ -106,6 +134,9 @@ export type InventoryItem = {
   season?: string;
   ability_access?: string;
   location?: string;
+  isConstruct?: boolean;
+  constructStats?: ConstructSpec;
+  constructState?: ConstructState;
 };
 
 export type AdvancementType =

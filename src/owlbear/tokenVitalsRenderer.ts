@@ -174,7 +174,16 @@ export function readTokenLink(item: Item): TokenCharacterLink | null {
   return {
     characterId: candidate.characterId,
     characterName: typeof candidate.characterName === 'string' ? candidate.characterName : 'Character',
-    entityKind: candidate.entityKind === 'npc' ? 'npc' : 'character',
+    entityKind:
+      candidate.entityKind === 'npc'
+        ? 'npc'
+        : candidate.entityKind === 'construct'
+          ? 'construct'
+          : 'character',
+    ownerCharacterId:
+      typeof candidate.ownerCharacterId === 'string' ? candidate.ownerCharacterId : undefined,
+    constructItemId:
+      typeof candidate.constructItemId === 'string' ? candidate.constructItemId : undefined,
     partyId: typeof candidate.partyId === 'string' ? candidate.partyId : undefined,
     showVitals: candidate.showVitals !== false,
     showAp: Boolean(candidate.showAp),

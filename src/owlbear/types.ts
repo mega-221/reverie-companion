@@ -2,12 +2,14 @@ import type { Character, CustomNpc } from '../types';
 
 export type VitalsBarPosition = 'bottom' | 'top';
 export type VitalsPositionMode = 'default' | 'override';
-export type TokenEntityKind = 'character' | 'npc';
+export type TokenEntityKind = 'character' | 'npc' | 'construct';
 
 export type TokenCharacterLink = {
   characterId: string;
   characterName: string;
   entityKind: TokenEntityKind;
+  ownerCharacterId?: string;
+  constructItemId?: string;
   partyId?: string;
   showVitals: boolean;
   showAp: boolean;
@@ -73,6 +75,8 @@ export type AssignableEntityEntry = {
   badge: string;
   partyId?: string;
   canEdit: boolean;
+  ownerCharacterId?: string;
+  constructItemId?: string;
   character?: Character;
   npc?: CustomNpc;
 };

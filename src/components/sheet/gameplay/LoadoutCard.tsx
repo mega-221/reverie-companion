@@ -1,24 +1,45 @@
 import { useState } from 'react';
-import type { Character } from '../../../types';
+import type { Character, CharacterData, InventoryItem } from '../../../types';
 import { useCompendium } from '../../../CompendiumContext';
 import { equipItem, unequipSlot, equipExtraItem, unequipExtraSlot } from '../../../inventory';
 import { getEquippedArmourInfo, getArmourRequiredCarry, getCharacterCarryRank, normalizeArmourCategory } from '../../../calc';
 import { ARMOUR_CATEGORY_RULES } from '../../../armourCatalog';
 import { KeywordText } from '../../common/KeywordText';
+import CompactVitalMeter from '../../party/CompactVitalMeter';
+import {
+  getConstructSpec,
+  getConstructState,
+  updateCharacterConstructVital,
+} from '../../../utils/constructs';
 
-export default function LoadoutCard({ char, patch, onOpenInventory }: { char: Character, patch: any, onOpenInventory: () => void }) {
+export default function LoadoutCard({
+  char,
+  patch,
+  onOpenInventory,
+}: {
+  char: Character;
+  patch: (p: Partial<CharacterData>) => void;
+  onOpenInventory: () => void;
+}) {
   const { getEntryByName } = useCompendium();
   const [dragOverSlot, setDragOverSlot] = useState<string | null>(null);
   const [activeLoadoutTab, setActiveLoadoutTab] = useState<'combat' | 'equipment'>('combat');
   const [expandedSlot, setExpandedSlot] = useState<string | null>(null);
+  const [adjustingConstructTvg, setAdjustingConstructTvg] = useState(false);
 
   const isMainHand2H = char.data.equipment?.mainHandMode === '2H';
   const armourInfo = getEquippedArmourInfo(char.data, getEntryByName);
 
-  const getItemName = (id: string) => {
-    if (!id) return '';
-    const item = char.data.items.find(i => i.id === id) || char.data.possessions?.find(i => i.id === id);
-    return item ? (item.customName || item.name) : '';
+  const findOwnedItem = (id: string): InventoryItem | undefined => {
+    if (!id) return undefined;
+    return char.data.items.find((i) => i.id === id) || char.data.possessions?.find((i) => i.id === id);
+  };
+
+  const handleConstructVitalDelta = (itemId: string, key: 'vigor' | 'tvg' | 'ap', delta: number) => {
+    const updated = updateCharacterConstructVital(char.data, itemId, key, delta, getEntryByName);
+    if (updated) {
+      patch({ items: updated.nextItems });
+    }
   };
 
   const handleDrop = (e: React.DragEvent, targetSlot: string, targetExtraIdx?: number) => {
@@ -46,7 +67,7 @@ export default function LoadoutCard({ char, patch, onOpenInventory }: { char: Ch
         const res = equipExtraItem(newData, targetExtraIdx, id, getEntryByName);
         if (res) newData = { ...newData, ...res };
       } else if (targetSlot === 'mainHand' || targetSlot === 'offHand' || targetSlot === 'armour') {
-        const itemObj = newData.items.find((i:any) => i.id === id);
+        const itemObj = newData.items.find((i: any) => i.id === id);
         const dbItem = getEntryByName(itemObj?.name || '');
         const req = String(dbItem?.data?.req || '');
         const isHybrid = req.includes('1H/2H');
@@ -125,7 +146,10 @@ export default function LoadoutCard({ char, patch, onOpenInventory }: { char: Ch
       ? char.data.equipment.extra?.[extraIndex!] 
       : char.data.equipment[key as keyof typeof char.data.equipment] as string;
       
-    const equippedName = getItemName(equippedId || '');
+    const equippedItem = equippedId ? findOwnedItem(equippedId) : undefined;
+    const equippedName = equippedItem ? (equippedItem.customName || equippedItem.name) : '';
+    const constructSpec = equippedItem ? getConstructSpec(equippedItem, getEntryByName) : null;
+    const constructState = equippedItem && constructSpec ? getConstructState(equippedItem, constructSpec) : null;
     const isBlocked = key === 'offHand' && isMainHand2H;
     const isArmourWarning = key === 'armour' && Boolean(armourInfo && !armourInfo.meetsCarryReq);
 
@@ -159,14 +183,23 @@ export default function LoadoutCard({ char, patch, onOpenInventory }: { char: Ch
           <div 
             className={`flex justify-between items-center p-2 select-none transition-all duration-75 ${equippedId && !isBlocked ? 'cursor-pointer hover:bg-white/5' : ''}`}
             onClick={() => {
-              if (equippedId && !isBlocked) setExpandedSlot(key);
-              else if (!equippedId && !isBlocked) onOpenInventory();
+              if (equippedId && !isBlocked) {
+                setAdjustingConstructTvg(false);
+                setExpandedSlot(key);
+              } else if (!equippedId && !isBlocked) {
+                onOpenInventory();
+              }
             }}
           >
             <span className={`text-sm truncate pr-2 ${equippedId && !isBlocked ? 'text-gray-200 font-bold' : 'text-gray-500 italic'}`}>
               {isBlocked ? 'Blocked (2H)' : equippedId ? equippedName : '— Empty —'}
             </span>
             <div className="flex items-center gap-1.5 shrink-0">
+              {constructSpec && constructState && !isBlocked && (
+                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-cyan-950/60 border border-cyan-800/80 text-cyan-300 tabular-nums">
+                  VG {constructState.vigor}{constructState.tvg > 0 ? `+${constructState.tvg}` : ''}/{constructSpec.vigorMax} · AP {constructState.ap}/{constructSpec.apMax}
+                </span>
+              )}
               {key === 'armour' && armourInfo && (
                 <>
                   {!armourInfo.meetsCarryReq && (
@@ -187,12 +220,11 @@ export default function LoadoutCard({ char, patch, onOpenInventory }: { char: Ch
     );
   };
 
-  const renderExpandedView = () => {
+  const resolveExpandedSlot = () => {
     if (!expandedSlot) return null;
-    
     let equippedId = '';
     let label = '';
-    
+
     if (expandedSlot === 'mainHand') { equippedId = char.data.equipment.mainHand; label = 'Main Hand'; }
     else if (expandedSlot === 'offHand') { equippedId = char.data.equipment.offHand; label = 'Off Hand'; }
     else if (expandedSlot === 'armour') { equippedId = char.data.equipment.armour; label = 'Armour'; }
@@ -203,8 +235,167 @@ export default function LoadoutCard({ char, patch, onOpenInventory }: { char: Ch
     }
 
     if (!equippedId) return null;
-    const item = char.data.items.find(i => i.id === equippedId) || char.data.possessions?.find(i => i.id === equippedId);
+    const item = findOwnedItem(equippedId);
     if (!item) return null;
+    const constructSpec = getConstructSpec(item, getEntryByName);
+    return { equippedId, label, item, constructSpec };
+  };
+
+  const expandedInfo = resolveExpandedSlot();
+
+  if (expandedInfo?.constructSpec) {
+    const { item, label, constructSpec } = expandedInfo;
+    const cState = getConstructState(item, constructSpec);
+    return (
+      <div className="bg-gray-800 border border-gray-700 rounded-xl shadow-sm p-3.5 flex flex-col justify-between gap-2.5 h-full animate-in fade-in zoom-in-95 duration-150">
+        <div className="flex items-start justify-between gap-2 border-b border-gray-700/80 pb-2 shrink-0">
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5">
+              <span className="text-[10px] font-bold text-gray-400 uppercase tracking-widest">{label}</span>
+              <span className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded bg-cyan-950/60 border border-cyan-800/80 text-cyan-300">
+                Construct
+              </span>
+            </div>
+            <h3 className="text-base font-bold text-gray-100 truncate mt-0.5">
+              {item.customName || item.name}
+            </h3>
+          </div>
+          <button
+            type="button"
+            onClick={() => { setExpandedSlot(null); setAdjustingConstructTvg(false); }}
+            className="text-gray-300 hover:text-white text-xs font-bold px-2.5 py-1 bg-black/40 rounded border border-gray-600 transition-colors shrink-0"
+          >
+            Close
+          </button>
+        </div>
+
+        <div className="grid grid-cols-3 gap-1.5 bg-gray-900/60 border border-gray-700/80 rounded-lg px-2 py-1.5 text-center shrink-0">
+          <div className="flex flex-col items-center justify-center border-r border-gray-700/70">
+            <span className="text-[9px] font-bold text-gray-500 uppercase tracking-wider">EVA</span>
+            <span className="text-sm font-bold text-cyan-300">{constructSpec.eva}</span>
+          </div>
+          <div className="flex flex-col items-center justify-center border-r border-gray-700/70">
+            <span className="text-[9px] font-bold text-gray-500 uppercase tracking-wider">DMG</span>
+            <span className="text-sm font-bold text-red-400">{constructSpec.dmg}</span>
+          </div>
+          <div className="flex flex-col items-center justify-center">
+            <span className="text-[9px] font-bold text-gray-500 uppercase tracking-wider">Movement</span>
+            <span className="text-sm font-bold text-emerald-300">{constructSpec.mov} tiles</span>
+          </div>
+        </div>
+
+        <div className="bg-black/30 border border-gray-700/80 rounded-lg px-2.5 py-2 flex flex-col gap-2 shrink-0">
+          <CompactVitalMeter
+            kind="vigor"
+            label="VG"
+            current={cState.vigor}
+            max={constructSpec.vigorMax}
+            temporaryVigor={cState.tvg}
+            barHeightClass="h-2"
+            leftExtra={
+              <label className="inline-flex items-center gap-1 text-[9px] font-semibold text-gray-400 cursor-pointer ml-1">
+                <input
+                  type="checkbox"
+                  checked={adjustingConstructTvg}
+                  onChange={(event) => setAdjustingConstructTvg(event.target.checked)}
+                  className="h-3 w-3 rounded"
+                  style={{ accentColor: '#76a5af' }}
+                  aria-label="Adjust Construct Temporary Vigor"
+                />
+                TVG
+              </label>
+            }
+            rightExtra={
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => handleConstructVitalDelta(item.id, adjustingConstructTvg ? 'tvg' : 'vigor', -1)}
+                  className="w-5 h-5 rounded border border-gray-700 bg-gray-900 hover:bg-gray-800 text-gray-300 font-bold text-xs flex items-center justify-center"
+                  aria-label="Decrease construct vigor"
+                >
+                  −
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleConstructVitalDelta(item.id, adjustingConstructTvg ? 'tvg' : 'vigor', 1)}
+                  className="w-5 h-5 rounded border border-gray-700 bg-gray-900 hover:bg-gray-800 text-gray-300 font-bold text-xs flex items-center justify-center"
+                  aria-label="Increase construct vigor"
+                >
+                  +
+                </button>
+              </div>
+            }
+          />
+
+          <CompactVitalMeter
+            kind="ap"
+            label="AP"
+            subtitle="Action Points"
+            current={cState.ap}
+            max={constructSpec.apMax}
+            barHeightClass="h-2"
+            leftExtra={
+              <span
+                className={`text-[9px] font-bold uppercase px-1.5 py-0.5 rounded border ${
+                  cState.ap > 0
+                    ? 'bg-cyan-950/60 border-cyan-800/80 text-cyan-300'
+                    : 'bg-black/40 border-gray-700 text-gray-400'
+                }`}
+              >
+                {cState.ap > 0 ? 'Granted' : 'Spent'}
+              </span>
+            }
+            rightExtra={
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => handleConstructVitalDelta(item.id, 'ap', -1)}
+                  disabled={cState.ap <= 0}
+                  className="w-5 h-5 rounded border border-gray-700 bg-gray-900 hover:bg-gray-800 disabled:opacity-40 text-gray-300 font-bold text-xs flex items-center justify-center"
+                  aria-label="Spend construct action point"
+                >
+                  −
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleConstructVitalDelta(item.id, 'ap', 1)}
+                  className="w-5 h-5 rounded border border-gray-700 bg-gray-900 hover:bg-gray-800 text-gray-300 font-bold text-xs flex items-center justify-center"
+                  aria-label="Grant construct action point"
+                >
+                  +
+                </button>
+              </div>
+            }
+          />
+        </div>
+
+        <div className="flex flex-col gap-1.5 shrink-0">
+          <span className="text-[10px] font-bold text-gray-500 uppercase tracking-widest">Abilities</span>
+          {constructSpec.abilities.map((ability) => (
+            <div
+              key={ability.name}
+              className="bg-black/35 border border-gray-700/80 rounded-lg px-2.5 py-1.5"
+            >
+              <div className="flex items-baseline justify-between gap-2">
+                <span className="text-xs font-bold text-gray-100">{ability.name}</span>
+                <span className="text-[10px] font-semibold text-gray-400 shrink-0">
+                  {ability.type} · {ability.snCost} SN · {ability.dmg} DMG · {ability.acc} ACC
+                </span>
+              </div>
+              <div className="text-xs text-gray-200 mt-0.5 leading-snug">
+                <span className="font-semibold text-gray-400">Effect: </span>
+                <KeywordText text={ability.effect} mode="effect" />
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  const renderExpandedView = () => {
+    if (!expandedInfo || expandedInfo.constructSpec) return null;
+    const { label, item } = expandedInfo;
 
     return (
       <div className="absolute inset-0 z-10 bg-gray-800 border border-gray-700 rounded-lg p-3 animate-in fade-in zoom-in-95 duration-200 flex flex-col shadow-lg">

@@ -37,6 +37,11 @@ import {
   buildCharacterVitalsPayload,
   buildNpcVitalsPayload,
 } from '../utils/vitalMath';
+import {
+  getEquippedConstructs,
+  parseConstructEntityId,
+  updateCharacterConstructVital,
+} from '../utils/constructs';
 import { normalizeFolderName } from '../utils/folderOrganizer';
 import { getCombatStorageKey, normalizeCombatEncounter } from '../utils/combatTrackerState';
 import {
@@ -72,6 +77,7 @@ import {
   applyPartyVitalsPayload,
   computeCombatOutlineMap,
   extractVitalsFromCharacter,
+  extractVitalsFromConstruct,
   extractVitalsFromNpc,
 } from './vitalsFormatter';
 
@@ -604,6 +610,7 @@ export function useObrRealtimeSync() {
 
         nextCharMap.set(char.id, char);
         nextVitalsMap.set(char.id, extractVitalsFromCharacter(char, getEntryByName));
+        const charCanEdit = isOwned || isAllowedEditor || leader;
         nextEntities.push({
           id: char.id,
           entityKind: 'character',
@@ -611,9 +618,30 @@ export function useObrRealtimeSync() {
           subtitle: `${normalizedData.identity.className || 'Adventurer'} · Tier ${normalizedData.progression.tier ?? 1}`,
           badge: isOwned ? 'Mine' : isAllowedEditor ? 'Editor' : 'Party PC',
           partyId: scenePartyId,
-          canEdit: isOwned || isAllowedEditor || leader,
+          canEdit: charCanEdit,
           character: char,
         });
+
+        for (const eqConstruct of getEquippedConstructs(char, getEntryByName)) {
+          if (seenEntityIds.has(eqConstruct.entityId)) continue;
+          seenEntityIds.add(eqConstruct.entityId);
+          nextVitalsMap.set(
+            eqConstruct.entityId,
+            extractVitalsFromConstruct(char, eqConstruct.item, eqConstruct.spec, eqConstruct.entityId)
+          );
+          nextEntities.push({
+            id: eqConstruct.entityId,
+            entityKind: 'construct',
+            name: eqConstruct.item.customName || eqConstruct.item.name,
+            subtitle: `${char.name || 'Character'}'s Construct · EVA ${eqConstruct.spec.eva} · MOV ${eqConstruct.spec.mov}`,
+            badge: 'Construct',
+            partyId: scenePartyId,
+            canEdit: charCanEdit,
+            ownerCharacterId: char.id,
+            constructItemId: eqConstruct.item.id,
+            character: char,
+          });
+        }
       }
 
       // Leader-only Party NPC Storage
@@ -755,11 +783,19 @@ export function useObrRealtimeSync() {
     for (const entry of assignableEntities) {
       if (entry.entityKind === 'character') {
         ids.add(entry.id);
+      } else if (entry.entityKind === 'construct' && entry.ownerCharacterId) {
+        ids.add(entry.ownerCharacterId);
       }
     }
     for (const token of sceneTokens) {
-      if (token.link?.characterId && token.link.entityKind !== 'npc') {
+      if (!token.link?.characterId) continue;
+      if (token.link.entityKind === 'character') {
         ids.add(token.link.characterId);
+      } else if (token.link.entityKind === 'construct') {
+        const ownerId =
+          token.link.ownerCharacterId ||
+          parseConstructEntityId(token.link.characterId)?.ownerCharId;
+        if (ownerId) ids.add(ownerId);
       }
     }
     return Array.from(ids).sort().join(',');
@@ -772,21 +808,63 @@ export function useObrRealtimeSync() {
 
     const updateCharacterRecord = (nextChar: Character) => {
       charsByIdRef.current.set(nextChar.id, nextChar);
-      setAssignableEntities((prev) =>
-        prev.map((entry) =>
-          entry.id === nextChar.id && entry.entityKind === 'character'
-            ? {
-                ...entry,
-                name: nextChar.name || entry.name,
-                character: nextChar,
-              }
-            : entry
-        )
-      );
+      const equippedConstructs = getEquippedConstructs(nextChar, getEntryByName);
+
+      setAssignableEntities((prev) => {
+        const pcEntry = prev.find((e) => e.id === nextChar.id && e.entityKind === 'character');
+        const charCanEdit =
+          pcEntry?.canEdit ??
+          (nextChar.user_id === user.id ||
+            (Array.isArray(nextChar.allowed_editors) &&
+              nextChar.allowed_editors.some((ed) => ed.user_id === user.id)) ||
+            isPartyLeaderRef.current);
+
+        const withoutOwnerConstructs = prev
+          .filter(
+            (entry) =>
+              !(entry.entityKind === 'construct' && entry.ownerCharacterId === nextChar.id)
+          )
+          .map((entry) =>
+            entry.id === nextChar.id && entry.entityKind === 'character'
+              ? {
+                  ...entry,
+                  name: nextChar.name || entry.name,
+                  character: nextChar,
+                }
+              : entry
+          );
+
+        const constructEntries: AssignableEntityEntry[] = equippedConstructs.map((eqConstruct) => ({
+          id: eqConstruct.entityId,
+          entityKind: 'construct',
+          name: eqConstruct.item.customName || eqConstruct.item.name,
+          subtitle: `${nextChar.name || 'Character'}'s Construct · EVA ${eqConstruct.spec.eva} · MOV ${eqConstruct.spec.mov}`,
+          badge: 'Construct',
+          partyId: scenePartyId,
+          canEdit: charCanEdit,
+          ownerCharacterId: nextChar.id,
+          constructItemId: eqConstruct.item.id,
+          character: nextChar,
+        }));
+
+        return [...withoutOwnerConstructs, ...constructEntries];
+      });
+
       const nextVitals = extractVitalsFromCharacter(nextChar, getEntryByName);
       setVitalsByCharId((prev) => {
         const next = new Map(prev);
+        for (const existingKey of next.keys()) {
+          if (parseConstructEntityId(existingKey)?.ownerCharId === nextChar.id) {
+            next.delete(existingKey);
+          }
+        }
         next.set(nextChar.id, nextVitals);
+        for (const eqConstruct of equippedConstructs) {
+          next.set(
+            eqConstruct.entityId,
+            extractVitalsFromConstruct(nextChar, eqConstruct.item, eqConstruct.spec, eqConstruct.entityId)
+          );
+        }
         return next;
       });
     };
@@ -1146,6 +1224,8 @@ export function useObrRealtimeSync() {
         characterId: entry.id,
         characterName: entry.name,
         entityKind: entry.entityKind,
+        ownerCharacterId: entry.ownerCharacterId,
+        constructItemId: entry.constructItemId,
         partyId: entry.partyId || scenePartyId || undefined,
         showVitals: options.showVitals,
         showAp: options.showAp,
@@ -1154,12 +1234,21 @@ export function useObrRealtimeSync() {
         updatedAt: new Date().toISOString(),
       };
 
-      const snapshot =
-        entry.entityKind === 'npc' && entry.npc
-          ? extractVitalsFromNpc(entry.npc)
-          : entry.character
-            ? extractVitalsFromCharacter(entry.character, getEntryByName)
-            : vitalsByCharIdRef.current.get(entry.id);
+      let snapshot: ObrVitalsSnapshot | undefined;
+      if (entry.entityKind === 'npc' && entry.npc) {
+        snapshot = extractVitalsFromNpc(entry.npc);
+      } else if (entry.entityKind === 'construct' && entry.character && entry.constructItemId) {
+        const matched = getEquippedConstructs(entry.character, getEntryByName).find(
+          (c) => c.item.id === entry.constructItemId
+        );
+        snapshot = matched
+          ? extractVitalsFromConstruct(entry.character, matched.item, matched.spec, entry.id)
+          : vitalsByCharIdRef.current.get(entry.id);
+      } else if (entry.character) {
+        snapshot = extractVitalsFromCharacter(entry.character, getEntryByName);
+      } else {
+        snapshot = vitalsByCharIdRef.current.get(entry.id);
+      }
 
       const nextMap = new Map(vitalsByCharIdRef.current);
       if (snapshot) {
@@ -1484,7 +1573,11 @@ export function useObrRealtimeSync() {
     const liveNpc = npcsByIdRef.current.get(link.characterId);
     const liveSnap = vitalsByCharIdRef.current.get(link.characterId);
     const targetName =
-      (link.entityKind === 'npc' ? liveNpc?.name : liveChar?.name) ||
+      (link.entityKind === 'npc'
+        ? liveNpc?.name
+        : link.entityKind === 'construct'
+          ? liveSnap?.name
+          : liveChar?.name) ||
       liveSnap?.name ||
       link.characterName ||
       'Character';
@@ -1612,6 +1705,80 @@ export function useObrRealtimeSync() {
           `party-sync:${scenePartyId}`,
           'party:npc-vitals',
           buildNpcVitalsPayload(scenePartyId, nextNpc),
+          localSenderTokenRef.current
+        );
+        return;
+      }
+
+      if (entityKind === 'construct') {
+        if (key === 'strain' || key === 'dp') return;
+        const parsed = parseConstructEntityId(entityId);
+        if (!parsed) return;
+        const ownerChar = charsByIdRef.current.get(parsed.ownerCharId);
+        if (!ownerChar) return;
+
+        const currentData = safeCharacterData(ownerChar.data);
+        const updatedConstruct = updateCharacterConstructVital(
+          currentData,
+          parsed.itemId,
+          key,
+          amount,
+          getEntryByName
+        );
+        if (!updatedConstruct) return;
+
+        const updatedAt = new Date().toISOString();
+        const nextData: CharacterData = {
+          ...currentData,
+          items: updatedConstruct.nextItems,
+        };
+        const nextChar: Character = {
+          ...ownerChar,
+          data: nextData,
+          updated_at: updatedAt,
+        };
+
+        charsByIdRef.current.set(parsed.ownerCharId, nextChar);
+        setAssignableEntities((prev) =>
+          prev.map((entry) =>
+            entry.id === entityId ||
+            (entry.entityKind === 'character' && entry.id === parsed.ownerCharId)
+              ? { ...entry, character: nextChar }
+              : entry
+          )
+        );
+
+        const nextSnap = extractVitalsFromConstruct(
+          nextChar,
+          updatedConstruct.updatedItem,
+          updatedConstruct.spec,
+          entityId
+        );
+        const nextVitalsMap = new Map(vitalsByCharIdRef.current);
+        nextVitalsMap.set(entityId, nextSnap);
+        setVitalsByCharId(nextVitalsMap);
+
+        await syncCanvasTokenVitals(
+          nextVitalsMap,
+          false,
+          themeColorsRef.current,
+          universalPositionRef.current,
+          combatOutlineRef.current
+        );
+
+        await saveAndMirrorCharacter({
+          characterId: parsed.ownerCharId,
+          data: nextData,
+          updatedAt,
+        });
+
+        await sendSharedOrEphemeralBroadcast(
+          `char-sync:${parsed.ownerCharId}`,
+          'sheet:patch',
+          {
+            senderId: clientSessionIdRef.current,
+            patch: { items: updatedConstruct.nextItems },
+          },
           localSenderTokenRef.current
         );
         return;

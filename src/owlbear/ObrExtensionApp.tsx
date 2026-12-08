@@ -15,6 +15,7 @@ import {
   type FolderFilter,
 } from '../utils/folderOrganizer';
 import { normalizeNpc } from '../utils/npcStorage';
+import { parseConstructEntityId } from '../utils/constructs';
 import {
   FolderBar,
   FolderMoveControl,
@@ -637,7 +638,7 @@ export default function ObrExtensionApp() {
 
     if (needsPartyGate) {
       return (
-        <div className="h-screen overflow-hidden rev-canvas pl-4 pr-3 py-2 flex items-center justify-center text-center text-[11px] text-zinc-300">
+        <div className="h-screen overflow-hidden rev-canvas pl-10 pr-2 py-2 flex items-center justify-center text-center text-[11px] text-zinc-300">
           Open the Reverie extension panel to connect this scene to your party.
         </div>
       );
@@ -645,13 +646,14 @@ export default function ObrExtensionApp() {
 
     if (!contextToken || !link) {
       return (
-        <div className="h-screen overflow-hidden rev-canvas pl-4 pr-3 py-2 flex items-center justify-center text-center text-[11px] text-zinc-400">
+        <div className="h-screen overflow-hidden rev-canvas pl-10 pr-2 py-2 flex items-center justify-center text-center text-[11px] text-zinc-400">
           Select a single linked token to edit vitals.
         </div>
       );
     }
 
     const isNpcLink = link.entityKind === 'npc';
+    const isConstructLink = link.entityKind === 'construct';
     const entry = entityByIdMap.get(link.characterId);
     const snapshot = vitalsByCharId.get(link.characterId);
     const canViewDetails = !isNpcLink || isPartyLeader;
@@ -660,7 +662,7 @@ export default function ObrExtensionApp() {
       (!isNpcLink || isPartyLeader);
 
     return (
-      <div className="h-screen overflow-hidden rev-canvas pl-4 pr-3 py-2 flex flex-col justify-center gap-1.5 font-sans text-stone-100">
+      <div className="h-screen overflow-hidden rev-canvas pl-10 pr-2 py-2 flex flex-col justify-center gap-1.5 font-sans text-stone-100">
         <div className="flex items-center justify-between gap-1.5 border-b rev-divider pb-1">
           <span className="font-cinzel font-bold text-xs text-stone-100 truncate">
             {snapshot?.name || link.characterName}
@@ -669,10 +671,12 @@ export default function ObrExtensionApp() {
             className={`text-[9px] uppercase tracking-wider px-1.5 py-0.5 rounded shrink-0 ${
               isNpcLink
                 ? 'bg-amber-950/70 text-amber-300 border border-amber-500/30'
-                : 'bg-zinc-800 text-zinc-300'
+                : isConstructLink
+                  ? 'bg-cyan-950/70 text-cyan-300 border border-cyan-500/30'
+                  : 'bg-zinc-800 text-zinc-300'
             }`}
           >
-            {isNpcLink ? 'NPC' : 'PC'}
+            {isNpcLink ? 'NPC' : isConstructLink ? 'Construct' : 'PC'}
           </span>
         </div>
 
@@ -685,7 +689,7 @@ export default function ObrExtensionApp() {
             compact
             hideDp
             snapshot={snapshot}
-            showAp={link.showAp || snapshot.apMax > 0 || snapshot.ap > 0}
+            showAp={link.showAp || isConstructLink || snapshot.apMax > 0 || snapshot.ap > 0}
             canEdit={canEdit}
             onAdjust={(key, delta) =>
               void adjustEntityVital(link.characterId, link.entityKind, key, delta)
@@ -697,7 +701,9 @@ export default function ObrExtensionApp() {
           <div className="text-[11px] text-zinc-400 py-1">
             {isNpcLink
               ? 'NPC not found in party NPC Storage.'
-              : 'Character not found in this party.'}
+              : isConstructLink
+                ? 'Equipped construct not found in this party.'
+                : 'Character not found in this party.'}
           </div>
         )}
       </div>
@@ -1395,6 +1401,10 @@ export default function ObrExtensionApp() {
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                     {filteredLinkedTokens.map(({ tokenId, tokenName, link }) => {
                       const isNpcLink = link.entityKind === 'npc';
+                      const isConstructLink = link.entityKind === 'construct';
+                      const ownerCharId = isConstructLink
+                        ? link.ownerCharacterId || parseConstructEntityId(link.characterId)?.ownerCharId
+                        : link.characterId;
                       const entry = entityByIdMap.get(link.characterId);
                       const snapshot = vitalsByCharId.get(link.characterId);
                       const canViewDetails = !isNpcLink || isPartyLeader;
@@ -1412,6 +1422,11 @@ export default function ObrExtensionApp() {
                                 {isNpcLink && (
                                   <span className="text-[9px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-amber-950/70 text-amber-300 border border-amber-500/30 shrink-0">
                                     Party NPC
+                                  </span>
+                                )}
+                                {isConstructLink && (
+                                  <span className="text-[9px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-cyan-950/70 text-cyan-300 border border-cyan-500/30 shrink-0">
+                                    Construct
                                   </span>
                                 )}
                               </div>
@@ -1438,20 +1453,22 @@ export default function ObrExtensionApp() {
                                 </button>
                               )}
                               {!isNpcLink ? (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setInspectingChar({
-                                      id: link.characterId,
-                                      character: entry?.character,
-                                      returnView: 'tokens',
-                                    })
-                                  }
-                                  className="rev-btn-secondary px-1.5 py-1 text-[10px] font-bold"
-                                  title="Open character sheet inside VTT"
-                                >
-                                  Sheet
-                                </button>
+                                ownerCharId ? (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setInspectingChar({
+                                        id: ownerCharId,
+                                        character: entry?.character,
+                                        returnView: 'tokens',
+                                      })
+                                    }
+                                    className="rev-btn-secondary px-1.5 py-1 text-[10px] font-bold"
+                                    title={isConstructLink ? 'Open owner character sheet' : 'Open character sheet inside VTT'}
+                                  >
+                                    Sheet
+                                  </button>
+                                ) : null
                               ) : (
                                 canViewDetails &&
                                 entry?.npc && (
@@ -1489,7 +1506,7 @@ export default function ObrExtensionApp() {
                           ) : snapshot ? (
                             <ObrVitalBarsPreview
                               snapshot={snapshot}
-                              showAp={link.showAp}
+                              showAp={link.showAp || isConstructLink}
                               canEdit={canEdit}
                               onAdjust={(key, delta) =>
                                 adjustEntityVital(link.characterId, link.entityKind, key, delta)
@@ -1499,7 +1516,9 @@ export default function ObrExtensionApp() {
                             <div className="text-[11px] text-zinc-400">
                               {isNpcLink
                                 ? 'NPC not found in this party’s NPC Storage.'
-                                : 'Character not found in this linked party.'}
+                                : isConstructLink
+                                  ? 'Construct is unequipped or unavailable in this party.'
+                                  : 'Character not found in this linked party.'}
                             </div>
                           )}
 

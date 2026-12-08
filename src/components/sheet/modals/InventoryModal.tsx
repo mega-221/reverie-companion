@@ -26,6 +26,12 @@ import {
 } from '../../../utils/itemTransfer';
 import { sendEphemeralBroadcast } from '../../../hooks/useVisibilityRealtime';
 import { vigorMax, strainMax, dpMax, apMax } from '../../../calc';
+import {
+  buildConstructInventoryItem,
+  getConstructSpec,
+  getConstructState,
+  updateCharacterConstructVital,
+} from '../../../utils/constructs';
 
 const WEAPON_SUBTYPES = ['Sword', 'Axe', 'Blunt', 'Polearm', 'Bow', 'Stealth', 'Pistol', 'Rifle', 'Eidoloscope', 'Leech', 'Instrument', 'Focus', 'Unconventional'] as const;
 
@@ -410,12 +416,19 @@ export default function InventoryModal({
   const availableDbSubtypes = getSubtypes(dbCategory, itemsDb);
 
   const addToBackpack = (name: string, extraData?: any, forceUnique = false) => {
+    const constructSpec = getConstructSpec(
+      extraData?.constructStats ? ({ name, ...extraData } as InventoryItem) : name,
+      getEntryByName
+    );
+    const shouldForceUnique = forceUnique || Boolean(constructSpec);
     const existing =
-      !forceUnique &&
+      !shouldForceUnique &&
       char.data.items.find((i: any) => !i.customName && i.name === name);
     let newItems;
     if (existing) {
       newItems = char.data.items.map((i: any) => i.id === existing.id ? { ...i, qty: i.qty + 1 } : i);
+    } else if (constructSpec) {
+      newItems = [...char.data.items, buildConstructInventoryItem(constructSpec, extraData)];
     } else {
       newItems = [...char.data.items, { id: crypto.randomUUID(), name, qty: 1, ...extraData }];
     }
@@ -635,6 +648,68 @@ export default function InventoryModal({
 
   const renderItemStats = (name: string, fallbackItem?: any) => {
     const dbItem = getEntryByName(name);
+    const constructSpec = getConstructSpec(fallbackItem ?? dbItem ?? name, getEntryByName);
+    if (constructSpec) {
+      const hasOwnedState = Boolean(fallbackItem && typeof fallbackItem === 'object' && 'id' in fallbackItem);
+      const cState = hasOwnedState ? getConstructState(fallbackItem as InventoryItem, constructSpec) : null;
+      const stats = [
+        { label: 'EVA', value: constructSpec.eva, color: 'text-cyan-300' },
+        {
+          label: 'VG',
+          value: cState
+            ? `${cState.vigor}${cState.tvg > 0 ? `+${cState.tvg}` : ''}/${constructSpec.vigorMax}`
+            : constructSpec.vigorMax,
+          color: 'text-red-400',
+        },
+        {
+          label: 'AP',
+          value: cState ? `${cState.ap}/${constructSpec.apMax}` : constructSpec.apMax,
+          color: 'text-cyan-400',
+        },
+        { label: 'DMG', value: constructSpec.dmg, color: 'text-red-400' },
+        { label: 'MOV', value: `${constructSpec.mov} tiles`, color: 'text-emerald-300' },
+      ];
+      return (
+        <div className="space-y-2.5">
+          {fallbackItem?.customName && (
+            <div className="text-[11px] text-gray-400 italic">
+              Original item: <span className="text-gray-300">{fallbackItem.name}</span>
+            </div>
+          )}
+          <div className="flex flex-wrap justify-between gap-2 bg-gray-900/50 p-2 rounded border border-gray-800 shadow-inner text-center mt-1">
+            {stats.map((stat, idx) => (
+              <div
+                key={stat.label}
+                className={`flex-1 flex flex-col items-center justify-center min-w-[54px] ${idx !== stats.length - 1 ? 'border-r border-gray-700' : ''}`}
+              >
+                <span className="text-[10px] text-gray-500 font-bold uppercase tracking-wider mb-1">{stat.label}</span>
+                <span className={`text-sm font-bold tabular-nums ${stat.color}`}>{stat.value}</span>
+              </div>
+            ))}
+          </div>
+          {constructSpec.abilities.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="text-[10px] font-bold text-gray-500 uppercase tracking-widest">Abilities</div>
+              {constructSpec.abilities.map((ab) => (
+                <div key={ab.name} className="bg-black/40 border border-gray-700/80 rounded-lg px-3 py-2">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="text-xs font-bold text-gray-100">{ab.name}</span>
+                    <span className="text-[11px] font-semibold text-gray-400 shrink-0">
+                      {ab.type} · {ab.snCost} SN · {ab.dmg} DMG · {ab.acc} ACC
+                    </span>
+                  </div>
+                  <div className="text-xs text-gray-200 mt-1">
+                    <span className="font-semibold text-gray-400">Effect: </span>
+                    <KeywordText text={ab.effect} mode="effect" />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      );
+    }
+
     const data = dbItem?.data || fallbackItem;
     if (!data) return null;
 
@@ -992,8 +1067,11 @@ export default function InventoryModal({
 
                   {(char.data.equipment.extra || []).map((extraId: string, idx: number) => {
                     const key = `extra-${idx}`;
+                    const equippedItemObj = extraId ? char.data.items.find((i: any) => i.id === extraId) : undefined;
                     const equippedName = getItemName(extraId);
                     const rawEquippedName = getRawItemName(extraId);
+                    const constructSpec = equippedItemObj ? getConstructSpec(equippedItemObj, getEntryByName) : null;
+                    const constructState = equippedItemObj && constructSpec ? getConstructState(equippedItemObj, constructSpec) : null;
                     const isExpanded = expandedEquippedSlot === key;
                     return (
                       <div 
@@ -1014,24 +1092,85 @@ export default function InventoryModal({
                           className={`flex justify-between items-center p-2.5 select-none transition-all duration-75 ${extraId ? 'cursor-pointer hover:bg-white/5 active:opacity-60' : ''}`}
                           onClick={() => extraId && setExpandedEquippedSlot(isExpanded ? null : key)}
                         >
-                          <div className="flex items-center gap-3">
+                          <div className="flex items-center gap-3 min-w-0">
                             <span className="text-[10px] font-bold text-gray-500 uppercase w-20 shrink-0">Equipment {idx + 1}</span>
-                            <span className={`text-sm ${extraId ? 'text-gray-200 font-bold' : 'text-gray-500 italic'}`}>
+                            <span className={`text-sm truncate ${extraId ? 'text-gray-200 font-bold' : 'text-gray-500 italic'}`}>
                               {extraId ? equippedName : '— Empty —'}
                             </span>
                           </div>
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {constructSpec && constructState && (
+                              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-cyan-950/60 border border-cyan-800/80 text-cyan-300 tabular-nums">
+                                VG {constructState.vigor}{constructState.tvg > 0 ? `+${constructState.tvg}` : ''}/{constructSpec.vigorMax} · AP {constructState.ap}/{constructSpec.apMax}
+                              </span>
+                            )}
                             {extraId && <span className="text-gray-500 text-[10px]">{isExpanded ? '▲' : '▼'}</span>}
                             <button onClick={(e) => { e.stopPropagation(); removeExtraSlot(idx); }} className="rev-icon-btn rev-icon-btn-danger text-lg" title="Remove slot">×</button>
                           </div>
                         </div>
                         
                         {isExpanded && extraId && (() => {
-                          const equippedItemObj = char.data.items.find((i: any) => i.id === extraId);
                           const eqPanelKey = `eq-extra-${idx}`;
                           return (
                             <div className="p-3 border-t border-gray-700 bg-black/40 text-sm">
                               {renderItemStats(rawEquippedName, equippedItemObj)}
+                              {!readOnly && equippedItemObj && constructSpec && constructState && (
+                                <div className="mt-3 flex flex-wrap items-center gap-3 bg-gray-900/50 border border-gray-800 rounded-lg px-3 py-2">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="text-[10px] font-bold uppercase text-gray-400">VG</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const res = updateCharacterConstructVital(char.data, equippedItemObj.id, 'vigor', -1, getEntryByName);
+                                        if (res) patch({ items: res.nextItems });
+                                      }}
+                                      className="w-6 h-6 rounded border border-gray-700 bg-black/40 hover:bg-gray-800 text-xs font-bold text-gray-200"
+                                    >
+                                      −
+                                    </button>
+                                    <span className="text-xs font-bold tabular-nums text-gray-100 min-w-[40px] text-center">
+                                      {constructState.vigor}/{constructSpec.vigorMax}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const res = updateCharacterConstructVital(char.data, equippedItemObj.id, 'vigor', 1, getEntryByName);
+                                        if (res) patch({ items: res.nextItems });
+                                      }}
+                                      className="w-6 h-6 rounded border border-gray-700 bg-black/40 hover:bg-gray-800 text-xs font-bold text-gray-200"
+                                    >
+                                      +
+                                    </button>
+                                  </div>
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="text-[10px] font-bold uppercase text-cyan-400">AP</span>
+                                    <button
+                                      type="button"
+                                      disabled={constructState.ap <= 0}
+                                      onClick={() => {
+                                        const res = updateCharacterConstructVital(char.data, equippedItemObj.id, 'ap', -1, getEntryByName);
+                                        if (res) patch({ items: res.nextItems });
+                                      }}
+                                      className="w-6 h-6 rounded border border-gray-700 bg-black/40 hover:bg-gray-800 disabled:opacity-40 text-xs font-bold text-gray-200"
+                                    >
+                                      −
+                                    </button>
+                                    <span className="text-xs font-bold tabular-nums text-cyan-200 min-w-[34px] text-center">
+                                      {constructState.ap}/{constructSpec.apMax}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const res = updateCharacterConstructVital(char.data, equippedItemObj.id, 'ap', 1, getEntryByName);
+                                        if (res) patch({ items: res.nextItems });
+                                      }}
+                                      className="w-6 h-6 rounded border border-gray-700 bg-black/40 hover:bg-gray-800 text-xs font-bold text-gray-200"
+                                    >
+                                      +
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
                               <div className="flex flex-col sm:flex-row gap-2 mt-3">
                                 <button onClick={() => { 
                                     const result = unequipExtraSlot(char.data, idx); 
@@ -1358,6 +1497,11 @@ export default function InventoryModal({
                           <span className="font-bold text-gray-200 truncate">{item.name}</span>
                           {item.data.subtype && (
                             <span className="text-[9px] text-gray-400 bg-black/40 px-1.5 py-0.5 rounded border border-gray-700 uppercase shrink-0">{item.data.subtype}</span>
+                          )}
+                          {item.data.isConstruct && (
+                            <span className="text-[9px] text-cyan-300 bg-cyan-950/50 px-1.5 py-0.5 rounded border border-cyan-800/70 uppercase font-bold shrink-0">
+                              EVA {item.data.eva} · VG {item.data.vigorMax} · AP {item.data.apMax}
+                            </span>
                           )}
                           {String(item.data.category || '').toLowerCase() === 'armour' && item.data.ap !== undefined && (
                             <span className="text-[9px] text-cyan-300 bg-cyan-950/50 px-1.5 py-0.5 rounded border border-cyan-800/70 uppercase font-bold shrink-0">AP {item.data.ap}</span>

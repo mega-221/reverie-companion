@@ -19,7 +19,8 @@ export default function ObrVitalBarsPreview({
   hideDp?: boolean;
 }) {
   const [adjustingTvg, setAdjustingTvg] = useState(false);
-  const hasAp = showAp && (snapshot.apMax > 0 || snapshot.ap > 0);
+  const isConstruct = snapshot.entityKind === 'construct';
+  const hasAp = (showAp || isConstruct) && (snapshot.apMax > 0 || snapshot.ap > 0);
   const apCounter = formatApCornerCounter(snapshot);
 
   const renderStepper = (adjustKey: VitalKind | 'tvg') =>
@@ -28,7 +29,7 @@ export default function ObrVitalBarsPreview({
         <button
           type="button"
           onClick={() => onAdjust(adjustKey, -1)}
-          className="w-5 h-4 flex items-center justify-center hover:bg-white/10 text-xs font-bold leading-none"
+          className="w-5.5 h-5 flex items-center justify-center hover:bg-white/10 text-xs font-bold leading-none"
           style={{ color: 'var(--rev-text-muted)' }}
           aria-label={`Decrease ${adjustKey}`}
         >
@@ -37,7 +38,7 @@ export default function ObrVitalBarsPreview({
         <button
           type="button"
           onClick={() => onAdjust(adjustKey, 1)}
-          className="w-5 h-4 flex items-center justify-center hover:bg-white/10 text-xs font-bold leading-none border-l rev-divider-subtle"
+          className="w-5.5 h-5 flex items-center justify-center hover:bg-white/10 text-xs font-bold leading-none border-l rev-divider-subtle"
           style={{ color: 'var(--rev-text-muted)' }}
           aria-label={`Increase ${adjustKey}`}
         >
@@ -76,17 +77,19 @@ export default function ObrVitalBarsPreview({
         rightExtra={renderStepper(adjustingTvg ? 'tvg' : 'vigor')}
       />
 
-      <CompactVitalMeter
-        kind="strain"
-        label="SN"
-        subtitle={compact ? undefined : 'Strain'}
-        current={snapshot.strain}
-        max={Math.max(1, snapshot.strainMax)}
-        barHeightClass={compact ? 'h-1.5' : 'h-2'}
-        rightExtra={renderStepper('strain')}
-      />
+      {!isConstruct && snapshot.strainMax > 0 && (
+        <CompactVitalMeter
+          kind="strain"
+          label="SN"
+          subtitle={compact ? undefined : 'Strain'}
+          current={snapshot.strain}
+          max={Math.max(1, snapshot.strainMax)}
+          barHeightClass={compact ? 'h-1.5' : 'h-2'}
+          rightExtra={renderStepper('strain')}
+        />
+      )}
 
-      {!hideDp && (
+      {!hideDp && !isConstruct && snapshot.dpMax > 0 && (
         <CompactVitalMeter
           kind="dp"
           label="DP"
@@ -116,7 +119,7 @@ export default function ObrVitalBarsPreview({
             </span>
             {!compact && (
               <span className="text-[10px] font-medium" style={{ color: 'var(--rev-text-muted)' }}>
-                Armour Counter
+                {isConstruct ? 'Action Points' : 'Armour Counter'}
               </span>
             )}
           </div>

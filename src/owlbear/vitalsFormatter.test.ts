@@ -2,6 +2,11 @@ import { describe, expect, it } from 'vitest';
 import { defaultCharacterData } from '../defaults';
 import type { Character } from '../types';
 import { createPartyNpc } from '../utils/npcStorage';
+import {
+  DRAGONFLY_CONSTRUCT_SPEC,
+  buildConstructEntityId,
+  buildConstructInventoryItem,
+} from '../utils/constructs';
 import type { CombatEncounterState } from '../types';
 import {
   OBR_CANVAS_LABEL_FONT,
@@ -13,6 +18,7 @@ import {
   computeCombatOutlineMap,
   computeVitalsSignature,
   extractVitalsFromCharacter,
+  extractVitalsFromConstruct,
   extractVitalsFromNpc,
   formatAllVitalsForToken,
   formatApCornerCounter,
@@ -214,5 +220,35 @@ describe('vitalsFormatter', () => {
 
     const inactive = computeCombatOutlineMap({ ...encounter, active: false });
     expect(inactive.size).toBe(0);
+  });
+
+  it('extracts equipped construct vitals (VG + default 0 AP) and omits SN/DP bars', () => {
+    const data = defaultCharacterData();
+    const dfItem = buildConstructInventoryItem(DRAGONFLY_CONSTRUCT_SPEC, { id: 'df-item-1' });
+    data.items = [dfItem];
+    data.equipment.extra = ['df-item-1'];
+
+    const char: Character = {
+      id: 'char-owner',
+      user_id: 'user-1',
+      name: 'Lyra',
+      data,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    };
+
+    const entityId = buildConstructEntityId(char.id, dfItem.id);
+    const snapshot = extractVitalsFromConstruct(char, dfItem, DRAGONFLY_CONSTRUCT_SPEC, entityId);
+    expect(snapshot.entityKind).toBe('construct');
+    expect(snapshot.vigor).toBe(8);
+    expect(snapshot.vigorMax).toBe(8);
+    expect(snapshot.ap).toBe(0);
+    expect(snapshot.apMax).toBe(1);
+    expect(snapshot.strainMax).toBe(0);
+    expect(snapshot.dpMax).toBe(0);
+
+    expect(formatCanvasVitalsForToken(snapshot).map((b) => b.shortLabel)).toEqual(['VG']);
+    expect(formatAllVitalsForToken(snapshot, true).map((b) => b.shortLabel)).toEqual(['VG', 'AP']);
+    expect(formatApCornerCounter(snapshot).labelText).toBe('AP 0');
   });
 });

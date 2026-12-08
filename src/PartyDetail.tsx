@@ -18,7 +18,13 @@ import { sendEphemeralBroadcast, useVisibilityRealtime } from './hooks/useVisibi
 import { useBodyScrollLock } from './hooks/useBodyScrollLock';
 import { useEscapeKey } from './hooks/useEscapeKey';
 import { safeCharacterData, saveAndMirrorCharacter } from './utils/characterSync';
-import { executePartyTransferAction, type PartyTransferOffer } from './utils/itemTransfer';
+import {
+  claimOrRejectLeaderGift,
+  dispatchPartyLeaderItemGift,
+  executePartyTransferAction,
+  type PartyLeaderItemGift,
+  type PartyTransferOffer,
+} from './utils/itemTransfer';
 import { fetchEnrichedPartyCharacters, type SharedPartyCharacterRow } from './utils/partyData';
 import { buildCharacterVitalsPayload } from './utils/vitalMath';
 import { getCombatStorageKey, normalizeCombatEncounter } from './utils/combatTrackerState';
@@ -87,6 +93,8 @@ export default function PartyDetail({
   const [savingMeta, setSavingMeta] = useState(false);
 
   const [isNotifyModalOpen, setIsNotifyModalOpen] = useState(false);
+  const [notifyModalInitialMode, setNotifyModalInitialMode] = useState<'prompt' | 'give' | 'crisis'>('prompt');
+  const [notifyModalInitialGrant, setNotifyModalInitialGrant] = useState<'xp' | 'dp' | 'item'>('xp');
   const [notificationQueue, setNotificationQueue] = useState<PartyNotificationPayload[]>([]);
   const [dateTransition, setDateTransition] = useState<PartyDateTransition | null>(null);
   const [crisisChar, setCrisisChar] = useState<Character | null>(null);
@@ -393,6 +401,26 @@ export default function PartyDetail({
   }, [isLeaderMenuOpen]);
 
   async function handleSendNotification(payload: PartyNotificationPayload) {
+    if (payload.type === 'give' && payload.grantResource === 'item' && payload.grantItem) {
+      const giftRes = await dispatchPartyLeaderItemGift({
+        giftId: payload.leaderGiftOfferId,
+        partyId,
+        partyName: payload.partyName,
+        leaderUserId: userId,
+        leaderName: userUsername,
+        targetUserIds: payload.targetUserIds,
+        item: payload.grantItem,
+        message: payload.message,
+        createdAt: payload.createdAt,
+      });
+      if (!giftRes.ok) {
+        throw new Error(giftRes.error || 'Could not record item gift in party chat.');
+      }
+      if (giftRes.chatMessage) {
+        setIncomingChatMessages(prev => [...prev, giftRes.chatMessage!]);
+      }
+    }
+
     // 1. Broadcast to targeted players currently viewing this party dashboard
     broadcast('party:notify', payload);
 
@@ -611,6 +639,29 @@ export default function PartyDetail({
     accepted: boolean,
     targetCharacterId?: string
   ) => {
+    if (notif.grantResource === 'item' && notif.grantItem) {
+      const amount = Math.max(1, Math.trunc(notif.grantAmount || notif.grantItem.qty || 1));
+      const itemToDeliver = { ...notif.grantItem, qty: amount };
+      if (notif.leaderGiftOfferId) {
+        const res = await claimOrRejectLeaderGift({
+          giftId: notif.leaderGiftOfferId,
+          partyId: notif.partyId || partyId,
+          item: itemToDeliver,
+          action: accepted ? 'claim' : 'reject',
+          targetCharacterId: accepted ? targetCharacterId : undefined,
+          actorUserId: userId,
+          actorUsername: userUsername,
+          getEntryByName,
+        });
+        if (!res.ok) {
+          throw new Error(res.error || 'Could not process item gift.');
+        }
+        handleApplyTransferCharUpdate(res.updatedChar);
+        setChatRefreshSignal(n => n + 1);
+      }
+      return;
+    }
+
     if (!accepted || !targetCharacterId) return;
     const amount = Math.max(1, Math.trunc(notif.grantAmount || 0));
     if (amount <= 0) return;
@@ -800,6 +851,28 @@ export default function PartyDetail({
     handleApplyTransferCharUpdate(res.updatedChar);
   };
 
+  const handleLeaderGiftAction = async (
+    gift: PartyLeaderItemGift,
+    action: 'claim' | 'reject',
+    targetCharacterId?: string
+  ) => {
+    const res = await claimOrRejectLeaderGift({
+      giftId: gift.giftId,
+      partyId: gift.partyId || partyId,
+      item: gift.item,
+      action,
+      targetCharacterId,
+      actorUserId: userId,
+      actorUsername: userUsername,
+      getEntryByName,
+    });
+    if (!res.ok) {
+      throw new Error(res.error || 'Could not process item gift.');
+    }
+    handleApplyTransferCharUpdate(res.updatedChar);
+    setChatRefreshSignal(n => n + 1);
+  };
+
   const partyChatPanel = (
     <Suspense fallback={<div className="sheet-panel p-8 text-sm text-center" style={{ color: 'var(--rev-text-muted)' }}>Loading party chat...</div>}>
       <PartyChat
@@ -819,6 +892,8 @@ export default function PartyDetail({
         onBroadcastMessage={(msg) => broadcast('party:chat', msg)}
         onBroadcastDeleteMessage={(messageId) => broadcast('party:chat:delete', { id: messageId })}
         onRespondTransferOffer={handleTransferOfferAction}
+        giveTargets={giveTargets}
+        onRespondLeaderGift={handleLeaderGiftAction}
       />
     </Suspense>
   );
@@ -978,7 +1053,11 @@ export default function PartyDetail({
           {isLeader && (
             <button
               type="button"
-              onClick={() => setIsNotifyModalOpen(true)}
+              onClick={() => {
+                setNotifyModalInitialMode('prompt');
+                setNotifyModalInitialGrant('xp');
+                setIsNotifyModalOpen(true);
+              }}
               className="h-9 sm:h-10 inline-flex items-center justify-center rev-btn-secondary px-3 sm:px-3.5 font-bold text-xs sm:text-sm shadow-sm text-center whitespace-nowrap"
             >
               Notify Players
@@ -1016,6 +1095,20 @@ export default function PartyDetail({
                   role="menu"
                   className="sheet-modal absolute right-0 mt-2 w-52 z-[150] p-1.5 shadow-2xl animate-in fade-in zoom-in-95 duration-150"
                 >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setIsLeaderMenuOpen(false);
+                      setNotifyModalInitialMode('give');
+                      setNotifyModalInitialGrant('item');
+                      setIsNotifyModalOpen(true);
+                    }}
+                    className="w-full text-left px-3 py-2 text-sm font-bold rounded transition-colors hover:bg-white/5"
+                    style={{ color: 'var(--rev-accent-text)' }}
+                  >
+                    Give Item to Members
+                  </button>
                   <button
                     type="button"
                     role="menuitem"
@@ -1292,6 +1385,8 @@ export default function PartyDetail({
           leaderUserId={userId}
           members={members}
           memberUsernames={memberUsernames}
+          initialMode={notifyModalInitialMode}
+          initialGrantResource={notifyModalInitialGrant}
           onSendNotification={handleSendNotification}
         />
       )}

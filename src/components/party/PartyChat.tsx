@@ -9,9 +9,12 @@ import {
 } from '../../utils/diceRoller';
 import {
   getItemDisplayLabel,
+  getLeaderGiftAckKey,
   isItemTransferAckContent,
   parseItemTransferAck,
   parseItemTransferOffer,
+  parseLeaderItemGift,
+  type PartyLeaderItemGift,
   type PartyTransferAck,
   type PartyTransferOffer,
 } from '../../utils/itemTransfer';
@@ -81,6 +84,8 @@ export default function PartyChat({
   onBroadcastMessage,
   onBroadcastDeleteMessage,
   onRespondTransferOffer,
+  giveTargets = [],
+  onRespondLeaderGift,
 }: {
   partyId: string;
   userId: string;
@@ -101,6 +106,12 @@ export default function PartyChat({
     offer: PartyTransferOffer,
     action: 'claim' | 'return' | 'reclaim'
   ) => Promise<void> | void;
+  giveTargets?: { id: string; name: string }[];
+  onRespondLeaderGift?: (
+    gift: PartyLeaderItemGift,
+    action: 'claim' | 'reject',
+    targetCharacterId?: string
+  ) => Promise<void> | void;
 }) {
   const [messages, setMessages] = useState<PartyMessage[]>([]);
   const [loading, setLoading] = useState(true);
@@ -110,6 +121,7 @@ export default function PartyChat({
   const [draft, setDraft] = useState('');
   const [deletingIds, setDeletingIds] = useState<Set<string>>(new Set());
   const [processingOfferIds, setProcessingOfferIds] = useState<Set<string>>(new Set());
+  const [giftTargetMap, setGiftTargetMap] = useState<Record<string, string>>({});
   const [localActiveTab, setLocalActiveTab] = useState<'chat' | 'log'>('chat');
   const activeTab = controlledActiveTab ?? localActiveTab;
   const [unreadLogs, setUnreadLogs] = useState(0);
@@ -577,6 +589,175 @@ export default function PartyChat({
                         </span>
                       )}
                     </div>
+                  </div>
+                );
+              }
+
+              const leaderGift = parseLeaderItemGift(msg.content);
+              if (leaderGift) {
+                const myAck = transferAckMap.get(getLeaderGiftAckKey(leaderGift.giftId, userId));
+                const isTarget = leaderGift.targetUserIds.includes(userId);
+                const isBusy = processingOfferIds.has(leaderGift.giftId);
+                const label = getItemDisplayLabel(leaderGift.item);
+                const selectedCharId = giftTargetMap[leaderGift.giftId] || giveTargets[0]?.id || '';
+                const claimedNames: string[] = [];
+                for (const [ackKey, ackVal] of transferAckMap.entries()) {
+                  if (ackKey.startsWith(`${leaderGift.giftId}:`) && ackVal.action === 'claimed') {
+                    claimedNames.push(ackVal.actorName || 'Player');
+                  }
+                }
+
+                const runGiftAction = async (action: 'claim' | 'reject') => {
+                  if (!onRespondLeaderGift || isBusy) return;
+                  if (action === 'claim' && !selectedCharId) {
+                    setError('Share or create a character before claiming an item gift.');
+                    return;
+                  }
+                  setError(null);
+                  setProcessingOfferIds(prev => new Set(prev).add(leaderGift.giftId));
+                  try {
+                    await onRespondLeaderGift(
+                      leaderGift,
+                      action,
+                      action === 'claim' ? selectedCharId : undefined
+                    );
+                  } catch (err: any) {
+                    setError(err?.message || 'Could not process item gift.');
+                  } finally {
+                    setProcessingOfferIds(prev => {
+                      const next = new Set(prev);
+                      next.delete(leaderGift.giftId);
+                      return next;
+                    });
+                  }
+                };
+
+                return (
+                  <div
+                    key={msg.id}
+                    className="group w-full border rounded-lg p-3 bg-black/35 space-y-2"
+                    style={{
+                      borderColor: 'var(--rev-border)',
+                      borderLeftWidth: '4px',
+                      borderLeftColor:
+                        myAck?.action === 'claimed'
+                          ? '#34d399'
+                          : myAck?.action === 'returned'
+                          ? '#94a3b8'
+                          : '#22d3ee',
+                    }}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-cyan-300">
+                            Party Leader Gift
+                          </span>
+                          {leaderGift.item.isConstruct && (
+                            <span className="text-[9px] font-extrabold uppercase tracking-wider px-1 py-0.2 rounded bg-cyan-500/15 text-cyan-200 border border-cyan-500/40">
+                              Construct
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-sm font-bold truncate" style={{ color: 'var(--rev-text-bright)' }}>
+                          {leaderGift.item.qty}× {label}
+                        </div>
+                        <div className="text-xs" style={{ color: 'var(--rev-text-muted)' }}>
+                          From <strong style={{ color: 'var(--rev-text-secondary)' }}>{leaderGift.leaderName}</strong>
+                          {claimedNames.length > 0 && (
+                            <span className="ml-1.5 text-[11px] text-emerald-300">
+                              · Claimed ({claimedNames.length}/{leaderGift.targetUserIds.length})
+                            </span>
+                          )}
+                        </div>
+                        {leaderGift.message && (
+                          <div className="text-xs mt-1 whitespace-pre-wrap break-words" style={{ color: 'var(--rev-text-secondary)' }}>
+                            {leaderGift.message}
+                          </div>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span className="text-[11px] tabular-nums" style={{ color: 'var(--rev-text-faint)' }}>
+                          {formatTime(msg.created_at)}
+                        </span>
+                        {canDelete && (isLeader || !isTarget || Boolean(myAck)) && (
+                          <button
+                            type="button"
+                            disabled={isDeleting}
+                            onClick={() => handleDeleteMessage(msg)}
+                            aria-label="Delete item gift message"
+                            title="Delete item gift message"
+                            className="rev-icon-btn rev-icon-btn-danger text-base opacity-70 sm:opacity-40 group-hover:opacity-100 disabled:opacity-30"
+                          >
+                            ×
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {isTarget && (
+                      <div className="flex flex-col gap-2 pt-1">
+                        {!myAck ? (
+                          onRespondLeaderGift && (
+                            <>
+                              {giveTargets.length > 1 && (
+                                <select
+                                  value={selectedCharId}
+                                  onChange={(e) =>
+                                    setGiftTargetMap(prev => ({
+                                      ...prev,
+                                      [leaderGift.giftId]: e.target.value,
+                                    }))
+                                  }
+                                  disabled={isBusy}
+                                  className="rev-input px-2 py-1 text-xs font-bold"
+                                  aria-label="Receiving character"
+                                >
+                                  {giveTargets.map(t => (
+                                    <option key={t.id} value={t.id}>
+                                      {t.name}
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+                              <div className="flex items-center gap-2 w-full">
+                                <button
+                                  type="button"
+                                  disabled={isBusy || giveTargets.length === 0}
+                                  onClick={() => runGiftAction('claim')}
+                                  className="flex-1 px-3 py-1.5 rounded text-xs font-bold rev-btn-primary disabled:opacity-40"
+                                >
+                                  {isBusy
+                                    ? 'Accepting...'
+                                    : giveTargets.length === 1
+                                    ? `Accept (${giveTargets[0].name})`
+                                    : 'Accept Item'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => runGiftAction('reject')}
+                                  className="px-3 py-1.5 rounded text-xs font-bold rev-btn-secondary disabled:opacity-40"
+                                >
+                                  Decline
+                                </button>
+                              </div>
+                              {giveTargets.length === 0 && (
+                                <span className="text-[11px] text-amber-300">
+                                  Create or share a character to claim this item.
+                                </span>
+                              )}
+                            </>
+                          )
+                        ) : myAck.action === 'claimed' ? (
+                          <span className="text-[11px] font-bold text-emerald-300">Accepted</span>
+                        ) : (
+                          <span className="text-[11px] font-bold" style={{ color: 'var(--rev-text-muted)' }}>
+                            Declined
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
                 );
               }

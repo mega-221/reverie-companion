@@ -3,11 +3,14 @@ import type {
   Character,
   CombatEncounterState,
   CompendiumEntry,
+  ConstructSpec,
   CustomNpc,
+  InventoryItem,
   PartyNpcVitalsSyncPayload,
   PartyVitalsSyncPayload,
 } from '../types';
 import { safeCharacterData } from '../utils/characterSync';
+import { getConstructState } from '../utils/constructs';
 import { ensureNpcTrackers } from '../utils/npcStorage';
 import type {
   CombatTokenOutline,
@@ -98,6 +101,32 @@ export function extractVitalsFromNpc(npc: CustomNpc): ObrVitalsSnapshot {
     ap: t.ap,
     apMax: Math.max(0, ensured.stats.apMax),
     updatedAt: ensured.updatedAt || new Date().toISOString(),
+  };
+}
+
+export function extractVitalsFromConstruct(
+  char: Character,
+  item: InventoryItem,
+  spec: ConstructSpec,
+  entityId: string
+): ObrVitalsSnapshot {
+  const cState = getConstructState(item, spec);
+  const vMax = Math.max(1, spec.vigorMax);
+
+  return {
+    characterId: entityId,
+    entityKind: 'construct',
+    name: item.customName || item.name,
+    vigor: Math.min(vMax, cState.vigor),
+    tvg: Math.max(0, cState.tvg),
+    vigorMax: vMax,
+    strain: 0,
+    strainMax: 0,
+    dp: 0,
+    dpMax: 0,
+    ap: Math.max(0, cState.ap),
+    apMax: Math.max(0, spec.apMax),
+    updatedAt: char.updated_at || new Date().toISOString(),
   };
 }
 
@@ -318,11 +347,17 @@ export function formatAllVitalsForToken(
   snapshot: ObrVitalsSnapshot,
   showAp: boolean
 ): FormattedVitalBar[] {
+  const isConstruct = snapshot.entityKind === 'construct';
   const bars: FormattedVitalBar[] = [
     formatVitalBar('vigor', snapshot.vigor, snapshot.vigorMax, snapshot.tvg),
-    formatVitalBar('strain', snapshot.strain, snapshot.strainMax),
-    formatVitalBar('dp', snapshot.dp, snapshot.dpMax),
   ];
+
+  if (!isConstruct && snapshot.strainMax > 0) {
+    bars.push(formatVitalBar('strain', snapshot.strain, snapshot.strainMax));
+  }
+  if (!isConstruct && snapshot.dpMax > 0) {
+    bars.push(formatVitalBar('dp', snapshot.dp, snapshot.dpMax));
+  }
 
   if (showAp && (snapshot.apMax > 0 || snapshot.ap > 0)) {
     bars.push(formatVitalBar('ap', snapshot.ap, Math.max(1, snapshot.apMax)));
@@ -334,10 +369,14 @@ export function formatAllVitalsForToken(
 export function formatCanvasVitalsForToken(
   snapshot: ObrVitalsSnapshot
 ): FormattedVitalBar[] {
-  return [
+  const isConstruct = snapshot.entityKind === 'construct';
+  const bars: FormattedVitalBar[] = [
     formatVitalBar('vigor', snapshot.vigor, snapshot.vigorMax, snapshot.tvg),
-    formatVitalBar('strain', snapshot.strain, snapshot.strainMax),
   ];
+  if (!isConstruct && snapshot.strainMax > 0) {
+    bars.push(formatVitalBar('strain', snapshot.strain, snapshot.strainMax));
+  }
+  return bars;
 }
 
 export type FormattedApCounter = {
@@ -416,6 +455,7 @@ export function computeVitalsSignature(
 ): string {
   return [
     snapshot?.characterId ?? link.characterId,
+    snapshot?.entityKind ?? link.entityKind,
     snapshot?.vigor ?? 0,
     snapshot?.tvg ?? 0,
     snapshot?.vigorMax ?? 0,
@@ -430,6 +470,6 @@ export function computeVitalsSignature(
     combatOutline,
     boundsKey,
     themeKey,
-    'v5',
+    'v6',
   ].join('|');
 }

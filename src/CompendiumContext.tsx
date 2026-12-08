@@ -2,6 +2,8 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState } 
 import { supabase } from './supabase';
 import type { CompendiumEntry } from './types';
 
+import { BUILTIN_CONSTRUCT_ENTRIES } from './utils/constructs';
+
 type CompendiumContextType = {
   entries: CompendiumEntry[];
   loading: boolean;
@@ -18,15 +20,23 @@ type CompendiumContextType = {
 const CompendiumContext = createContext<CompendiumContextType | undefined>(undefined);
 
 export function CompendiumProvider({ children }: { children: React.ReactNode }) {
-  const [entries, setEntries] = useState<CompendiumEntry[]>([]);
+  const [dbEntries, setDbEntries] = useState<CompendiumEntry[]>([]);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     supabase.from('compendium').select('*').then(({ data }) => {
-      if (data) setEntries(data as CompendiumEntry[]);
+      if (data) setDbEntries(data as CompendiumEntry[]);
       setLoading(false);
     });
   }, []);
+
+  const entries = useMemo(() => {
+    const existingNames = new Set(dbEntries.map((e) => e.name.toLowerCase()));
+    const extras = BUILTIN_CONSTRUCT_ENTRIES.filter(
+      (builtin) => !existingNames.has(builtin.name.toLowerCase())
+    );
+    return extras.length > 0 ? [...dbEntries, ...extras] : dbEntries;
+  }, [dbEntries]);
 
   const indexes = useMemo(() => {
     const byType = new Map<string, CompendiumEntry[]>();

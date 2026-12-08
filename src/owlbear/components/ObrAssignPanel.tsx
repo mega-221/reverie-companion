@@ -218,6 +218,14 @@ export default function ObrAssignPanel({
     [filteredEntities, effectiveFolderFilter]
   );
 
+  const equippedConstructs = useMemo(
+    () =>
+      effectiveFolderFilter === ALL_FOLDER_FILTER
+        ? filteredEntities.filter((e) => e.entityKind === 'construct')
+        : [],
+    [filteredEntities, effectiveFolderFilter]
+  );
+
   const partyNpcs = useMemo(() => {
     const allNpcs = filteredEntities.filter((e) => e.entityKind === 'npc');
     return filterByFolder(allNpcs, effectiveFolderFilter, (e) => e.npc?.folder);
@@ -354,9 +362,17 @@ export default function ObrAssignPanel({
     }
   }
 
+  const handleSelectEntry = (entry: AssignableEntityEntry) => {
+    setSelectedEntityId(entry.id);
+    if (!existingLink && entry.entityKind === 'construct') {
+      setShowAp(true);
+    }
+  };
+
   const renderEntryRow = (entry: AssignableEntityEntry) => {
     const active = entry.id === selectedEntityId;
     const isNpc = entry.entityKind === 'npc';
+    const isConstruct = entry.entityKind === 'construct';
     return (
       <div
         key={`${entry.entityKind}-${entry.id}`}
@@ -364,13 +380,15 @@ export default function ObrAssignPanel({
           active
             ? isNpc
               ? 'border-amber-300/60 bg-amber-950/30 text-white'
-              : 'border-sky-300/60 bg-sky-950/35 text-white'
+              : isConstruct
+                ? 'border-cyan-300/60 bg-cyan-950/35 text-white'
+                : 'border-sky-300/60 bg-sky-950/35 text-white'
             : 'border-zinc-700/70 bg-zinc-900/60 text-zinc-200 hover:border-zinc-500'
         }`}
       >
         <button
           type="button"
-          onClick={() => setSelectedEntityId(entry.id)}
+          onClick={() => handleSelectEntry(entry)}
           onDoubleClick={() => void assignImmediately(entry)}
           title="Click to select · Double-click to link immediately"
           className="flex-1 min-w-0 text-left"
@@ -381,7 +399,9 @@ export default function ObrAssignPanel({
               className={`text-[10px] uppercase tracking-wider px-1.5 py-0.5 rounded shrink-0 ${
                 isNpc
                   ? 'bg-amber-950/70 text-amber-300 border border-amber-500/30'
-                  : 'bg-zinc-800 text-zinc-300'
+                  : isConstruct
+                    ? 'bg-cyan-950/70 text-cyan-300 border border-cyan-500/30'
+                    : 'bg-zinc-800 text-zinc-300'
               }`}
             >
               {entry.badge}
@@ -462,8 +482,8 @@ export default function ObrAssignPanel({
               onChange={(e) => setSearch(e.target.value)}
               placeholder={
                 isPartyLeader
-                  ? 'Search party characters or NPCs...'
-                  : 'Search party characters...'
+                  ? 'Search characters, constructs, or NPCs...'
+                  : 'Search party characters or constructs...'
               }
               className="rev-input w-full px-2.5 py-1.5 pr-7 text-xs"
             />
@@ -530,10 +550,11 @@ export default function ObrAssignPanel({
                 Loading party roster...
               </div>
             ) : partyCharacters.length === 0 &&
+              equippedConstructs.length === 0 &&
               partyNpcs.length === 0 &&
               (!isPartyLeader || filteredAccountTemplates.length === 0) ? (
               <div className="rev-inset p-3 text-xs text-zinc-400 text-center flex flex-col gap-2">
-                <span>No matching characters or party NPCs found.</span>
+                <span>No matching characters, constructs, or party NPCs found.</span>
                 {canCreateNpc && (
                   <button
                     type="button"
@@ -554,12 +575,22 @@ export default function ObrAssignPanel({
               <>
                 {partyCharacters.length > 0 && (
                   <div className="flex flex-col gap-1.5">
-                    {isPartyLeader && (partyNpcs.length > 0 || filteredAccountTemplates.length > 0) && (
+                    {(equippedConstructs.length > 0 ||
+                      (isPartyLeader && (partyNpcs.length > 0 || filteredAccountTemplates.length > 0))) && (
                       <div className="text-[10px] font-bold uppercase tracking-widest text-zinc-400 px-0.5">
                         Party Characters ({partyCharacters.length})
                       </div>
                     )}
                     {partyCharacters.map(renderEntryRow)}
+                  </div>
+                )}
+
+                {equippedConstructs.length > 0 && (
+                  <div className="flex flex-col gap-1.5">
+                    <div className="text-[10px] font-bold uppercase tracking-widest text-cyan-300/90 px-0.5 pt-1">
+                      Equipped Constructs ({equippedConstructs.length})
+                    </div>
+                    {equippedConstructs.map(renderEntryRow)}
                   </div>
                 )}
 
@@ -813,7 +844,11 @@ export default function ObrAssignPanel({
         {showVitals && (
           <>
             <label className="flex items-center justify-between text-xs text-zinc-300 cursor-pointer">
-              <span>Show Armour (AP) Corner Counter</span>
+              <span>
+                {selectedEntry?.entityKind === 'construct'
+                  ? 'Show Action Points (AP) Corner Counter'
+                  : 'Show Armour (AP) Corner Counter'}
+              </span>
               <input
                 type="checkbox"
                 checked={showAp}
