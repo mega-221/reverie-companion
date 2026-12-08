@@ -4,7 +4,10 @@ import '../index.css';
 import { ThemeProvider } from '../theme/ThemeContext';
 import { CompendiumProvider } from '../CompendiumContext';
 import { ErrorBoundary } from '../components/common/ErrorBoundary';
+import { installVitePreloadRecovery } from '../utils/chunkRecovery';
 import ObrExtensionApp from './ObrExtensionApp';
+
+installVitePreloadRecovery();
 
 createRoot(document.getElementById('obr-root')!).render(
   <StrictMode>

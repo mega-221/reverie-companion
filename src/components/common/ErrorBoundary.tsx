@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
+import { attemptChunkRecoveryReload, isChunkLoadError } from '../../utils/chunkRecovery';
 
 interface ErrorBoundaryProps {
   children: ReactNode;
@@ -21,10 +22,17 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
 
   componentDidCatch(error: Error, errorInfo: ErrorInfo) {
     console.error('Unhandled application error:', error, errorInfo);
+    if (isChunkLoadError(error)) {
+      attemptChunkRecoveryReload();
+    }
   }
 
   private handleReset = () => {
     this.setState({ hasError: false, error: null });
+  };
+
+  private handleReload = () => {
+    attemptChunkRecoveryReload({ force: true });
   };
 
   private handleResetNavigation = () => {
@@ -45,6 +53,8 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
       return this.props.children;
     }
 
+    const chunkError = isChunkLoadError(this.state.error);
+
     return (
       <div className="min-h-screen rev-canvas flex items-center justify-center p-4 font-sans">
         <div className="sheet-panel max-w-lg w-full p-6 sm:p-8 flex flex-col gap-5 shadow-2xl">
@@ -53,13 +63,15 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
               className="text-xs font-bold uppercase tracking-[0.25em]"
               style={{ color: 'var(--rev-accent-text)' }}
             >
-              Application Error
+              {chunkError ? 'Update Available' : 'Application Error'}
             </span>
             <h1 className="text-2xl font-spectral font-bold" style={{ color: 'var(--rev-text-bright)' }}>
-              Something went wrong
+              {chunkError ? 'A new version was deployed' : 'Something went wrong'}
             </h1>
             <p className="text-sm leading-relaxed" style={{ color: 'var(--rev-text-muted)' }}>
-              An unexpected error interrupted this view. Your saved characters and parties in the database are safe.
+              {chunkError
+                ? 'This view referenced an older app bundle after a recent update. Reload to load the latest files.'
+                : 'An unexpected error interrupted this view. Your saved characters and parties in the database are safe.'}
             </p>
           </div>
 
@@ -82,7 +94,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
             </button>
             <button
               type="button"
-              onClick={() => window.location.reload()}
+              onClick={this.handleReload}
               className="flex-1 py-2.5 px-4 text-sm font-bold rev-btn-primary"
             >
               Reload App
